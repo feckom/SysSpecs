@@ -19,13 +19,14 @@ namespace SysSpecs
         /// <summary>Renders all sections one below another into a bitmap.</summary>
         public static Bitmap Render(IList<Section> sections, int width = SnapshotWidth)
         {
-            int height = ReportRenderer.MeasureHeight(sections, width) + 16;
-            var bmp = new Bitmap(width, height, PixelFormat.Format24bppRgb);
+            int actualWidth = Math.Max(width, ReportRenderer.MeasureWidth(sections) + 40);
+            int height = ReportRenderer.MeasureHeight(sections, actualWidth) + 16;
+            var bmp = new Bitmap(actualWidth, height, PixelFormat.Format24bppRgb);
             using (var g = Graphics.FromImage(bmp))
             {
                 g.Clear(Theme.Background);
                 g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
-                ReportRenderer.Draw(g, sections, width, null);
+                ReportRenderer.Draw(g, sections, actualWidth, null);
             }
             return bmp;
         }

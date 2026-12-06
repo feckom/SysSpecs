@@ -18,12 +18,13 @@ namespace SysSpecs
         readonly MenuStrip _menu = new MenuStrip();
         readonly NavPanel _nav = new NavPanel();
         readonly InfoView _view = new InfoView();
-        readonly Panel _status = new Panel();
+        readonly StatusPanel _status = new StatusPanel();
         readonly System.Windows.Forms.Timer _sensorTimer = new System.Windows.Forms.Timer { Interval = 2000 };
 
         List<Section> _detail = new List<Section>();
         SensorReader _reader;
         bool _sensorBusy;
+        bool _loadingStatic;
         bool _isAdmin;
         bool _hadCache;
         string _current = "summary";
@@ -45,18 +46,17 @@ namespace SysSpecs
 
             _nav.Dock = DockStyle.Left;
             _nav.Width = 186;
-            _nav.Selecting += key =>
-            {
-                _current = key;
-                RefreshView();
-                if (key == "summary") FitToSummary(); // size the window to the summary, no scrollbar
-            };
+            _nav.Selecting += key => SelectSection(key);
 
             _view.Dock = DockStyle.Fill;
             _view.Status += s => { _statusText = s; _status.Invalidate(); };
             _view.ElevateRequested += _ => RequestElevation("This information needs administrator rights.");
+            _view.SectionClicked += key => SelectSection(key);
 
             BuildMenu();
+            _menu.Renderer = new DarkMenuRenderer();
+            _menu.BackColor = Theme.NavBackground;
+            _menu.ForeColor = Theme.Value;
             MainMenuStrip = _menu;
 
             // Docking: the Fill control first, then the edges, then the menu on top.
@@ -86,32 +86,35 @@ namespace SysSpecs
             catch { return null; }
         }
 
+        void SelectSection(string key)
+        {
+            if (string.IsNullOrEmpty(key) || _current == key) return;
+            _current = key;
+            _nav.Selected = key;
+            RefreshView();
+        }
+
         void BuildMenu()
         {
             var file = new ToolStripMenuItem("&File");
-            file.DropDownItems.Add("Save &Report as Text...", null, (s, e) => SaveReport());
-            file.DropDownItems.Add("Save &Snapshot as Image...", null, (s, e) => SaveSnapshot());
+            file.DropDownItems.Add(new ToolStripMenuItem("Save &Report as Text...", null, (s, e) => SaveReport()) { ShortcutKeys = Keys.Control | Keys.S });
+            file.DropDownItems.Add(new ToolStripMenuItem("Save &Snapshot as Image...", null, (s, e) => SaveSnapshot()) { ShortcutKeys = Keys.Control | Keys.Shift | Keys.S });
+            file.DropDownItems.Add(new ToolStripSeparator());
+            file.DropDownItems.Add("Restart as &Administrator...", null, (s, e) => RequestElevation("Restart with administrator rights to read protected sensors."));
             file.DropDownItems.Add(new ToolStripSeparator());
             file.DropDownItems.Add("E&xit", null, (s, e) => Close());
 
             var edit = new ToolStripMenuItem("&Edit");
-            edit.DropDownItems.Add("Copy &All", null, (s, e) => CopyAll());
-            edit.DropDownItems.Add("Copy &Section", null, (s, e) => CopySection());
+            edit.DropDownItems.Add(new ToolStripMenuItem("Copy &Section", null, (s, e) => CopySection()) { ShortcutKeys = Keys.Control | Keys.C });
+            edit.DropDownItems.Add(new ToolStripMenuItem("Copy &All", null, (s, e) => CopyAll()) { ShortcutKeys = Keys.Control | Keys.Shift | Keys.C });
 
             var view = new ToolStripMenuItem("&View");
-            view.DropDownItems.Add("&Refresh", null, async (s, e) => { await LoadStaticAsync(); await UpdateSensorsAsync(); });
-
-            var help = new ToolStripMenuItem("&Help");
-            help.DropDownItems.Add("Restart as &Administrator...", null, (s, e) => RequestElevation("Restart with administrator rights to read protected sensors."));
-            help.DropDownItems.Add(new ToolStripSeparator());
-            help.DropDownItems.Add("&About SysSpecs", null, (s, e) => MessageBox.Show(this,
-                "SysSpecs " + AppVersion + "\r\n\r\nPortable hardware information viewer.\r\nSettings and cache are stored in the .cache folder next to the exe.",
-                "About SysSpecs", MessageBoxButtons.OK, MessageBoxIcon.Information));
+            view.DropDownItems.Add(new ToolStripMenuItem("&Refresh", null, async (s, e) => { await LoadStaticAsync(true); await UpdateSensorsAsync(); }) { ShortcutKeys = Keys.F5 });
+            view.DropDownItems.Add(new ToolStripMenuItem("&Fit Window to Summary", null, (s, e) => FitToSummary(true)) { ShortcutKeys = Keys.Control | Keys.D0 });
 
             _menu.Items.Add(file);
             _menu.Items.Add(edit);
             _menu.Items.Add(view);
-            _menu.Items.Add(help);
         }
 
         protected override async void OnLoad(EventArgs e)
@@ -131,7 +134,7 @@ namespace SysSpecs
                 _detail = cached.Sections;
                 _hadCache = true;
                 RefreshView();
-                if (_current == "summary") FitToSummary(); // Summary always opens without a scrollbar
+                if (!_settings.HasBounds) FitToSummary();
                 SetStatus("Loaded from cache (" + cached.Taken.ToString("yyyy-MM-dd HH:mm") + ")");
             }
             else
@@ -139,7 +142,7 @@ namespace SysSpecs
                 SetStatus("Reading hardware...");
             }
 
-            await LoadStaticAsync();
+            await LoadStaticAsync(false);
             if (IsDisposed) return;
             await LoadSensorsAsync();
         }
@@ -155,17 +158,24 @@ namespace SysSpecs
             if (_settings.Maximized) WindowState = FormWindowState.Maximized;
         }
 
-        async Task LoadStaticAsync()
+        async Task LoadStaticAsync(bool manualRefresh)
         {
-            var (fingerprint, sections) = await Task.Run(() => (HardwareInfo.Fingerprint(), HardwareInfo.Collect()));
-            if (IsDisposed) return;
-            bool firstRun = !_hadCache;
-            _detail = sections;
-            _hadCache = true;
-            AppCache.SaveHardware(new CacheFile { Fingerprint = fingerprint, Taken = DateTime.Now, Sections = sections });
-            if (firstRun) FitToSummary();
-            RefreshView();
-            SetStatus(_isAdmin ? "Running as administrator" : "Standard user - some sensors need administrator rights");
+            if (_loadingStatic) return;
+            _loadingStatic = true;
+            if (manualRefresh) SetStatus("Refreshing hardware...");
+            try
+            {
+                var (fingerprint, sections) = await Task.Run(() => (HardwareInfo.Fingerprint(), HardwareInfo.Collect()));
+                if (IsDisposed) return;
+                bool firstRun = !_hadCache;
+                _detail = sections;
+                _hadCache = true;
+                AppCache.SaveHardware(new CacheFile { Fingerprint = fingerprint, Taken = DateTime.Now, Sections = sections });
+                if (firstRun && !_settings.HasBounds) FitToSummary();
+                RefreshView();
+                SetStatus(_isAdmin ? "Running as administrator" : "Standard user - some sensors need administrator rights");
+            }
+            finally { _loadingStatic = false; }
         }
 
         async Task LoadSensorsAsync()
@@ -198,12 +208,32 @@ namespace SysSpecs
         void ApplyTemperatures(Dictionary<string, double> values)
         {
             HardwareInfo.ApplyTemperatures(_detail, values);
-            _view.Invalidate();
+            _view.RefreshContent();
+            EnsureWidthFits(ViewFor(_current));
         }
 
         /// <summary>Summary shows the main lines of the 8 core sections; other views show full sections.</summary>
         List<Section> ViewFor(string key)
         {
+            if (key == "about")
+            {
+                return new List<Section>
+                {
+                    new Section
+                    {
+                        Key = "about",
+                        Title = "About SysSpecs",
+                        Items = new List<Item>
+                        {
+                            new Item { Text = "SysSpecs v" + AppVersion },
+                            new Item { Text = "Portable hardware information viewer." },
+                            new Item { Text = "      Settings and cache are stored in the .cache folder next to the exe." },
+                            new Item { Text = "Cache folder: " + AppCache.Dir },
+                            new Item { Text = "Mode: " + (_isAdmin ? "Administrator" : "Standard user") },
+                        }
+                    }
+                };
+            }
             if (key == "summary")
             {
                 return SummaryKeys
@@ -219,12 +249,32 @@ namespace SysSpecs
         {
             var view = ViewFor(_current);
             _view.SetSections(view, _current == "summary");
+            EnsureWidthFits(view);
             var title = _nav.TitleOf(_current);
             Text = _current == "summary" ? "SysSpecs" : "SysSpecs - " + title;
         }
 
-        void FitToSummary()
+        /// <summary>Expands the window sideways only if the current section has wider text.</summary>
+        void EnsureWidthFits(List<Section> view)
         {
+            if (WindowState == FormWindowState.Maximized || view == null || view.Count == 0) return;
+            int neededClientW = _nav.Width + ReportRenderer.MeasureWidth(view) + 32;
+            if (neededClientW <= ClientSize.Width) return;
+            var screen = Screen.FromControl(this).WorkingArea;
+            int maxClientW = screen.Width - (Width - ClientSize.Width) - 16;
+            int newClientW = Math.Min(neededClientW, Math.Max(MinimumSize.Width, maxClientW));
+            if (newClientW > ClientSize.Width)
+            {
+                ClientSize = new Size(newClientW, ClientSize.Height);
+                if (Right > screen.Right)
+                    Left = Math.Max(screen.Left, screen.Right - Width);
+            }
+        }
+
+        void FitToSummary(bool force = false)
+        {
+            if (!force && WindowState == FormWindowState.Maximized) return;
+            if (force && WindowState == FormWindowState.Maximized) WindowState = FormWindowState.Normal;
             var summary = ViewFor("summary");
             int contentW = Math.Max(520, ReportRenderer.MeasureWidth(summary) + 60);
             int contentH = ReportRenderer.MeasureHeight(summary, contentW, true) + 16;
@@ -241,12 +291,15 @@ namespace SysSpecs
             _status.Invalidate();
         }
 
+        static readonly Pen StatusBorderPen = new Pen(Theme.NavBorder);
+
         void DrawStatus(object sender, PaintEventArgs e)
         {
             var g = e.Graphics;
             g.Clear(Theme.Background);
+            g.DrawLine(StatusBorderPen, 0, 0, _status.Width, 0);
             var flags = TextFormatFlags.NoPadding | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine;
-            var r = new Rectangle(8, 0, _status.Width - 16, _status.Height);
+            var r = new Rectangle(8, 1, _status.Width - 16, _status.Height - 1);
             TextRenderer.DrawText(g, "v" + AppVersion, Theme.UiFont, r, Color.FromArgb(0xB2, 0xB6, 0xB9), flags);
             TextRenderer.DrawText(g, _statusText, Theme.UiFont, r, Color.FromArgb(0xB2, 0xB6, 0xB9), flags | TextFormatFlags.Right);
         }
@@ -308,8 +361,9 @@ namespace SysSpecs
             {
                 if (dlg.ShowDialog(this) != DialogResult.OK) return;
                 // The chosen filter decides the format, so fix the extension to match it.
-                string ext = new[] { ".png", ".jpg", ".pdf" }[dlg.FilterIndex - 1];
-                string path = Path.ChangeExtension(dlg.FileName, ext);
+                var exts = new[] { ".png", ".jpg", ".pdf" };
+                int idx = Math.Max(0, Math.Min(exts.Length - 1, dlg.FilterIndex - 1));
+                string path = Path.ChangeExtension(dlg.FileName, exts[idx]);
                 try
                 {
                     using (var bmp = SnapshotExport.Render(_detail))
@@ -362,6 +416,45 @@ namespace SysSpecs
         }
     }
 
+    sealed class StatusPanel : Panel
+    {
+        public StatusPanel()
+        {
+            DoubleBuffered = true;
+            ResizeRedraw = true;
+        }
+    }
+
+    sealed class DarkMenuRenderer : ToolStripProfessionalRenderer
+    {
+        public DarkMenuRenderer() : base(new DarkColorTable()) { }
+
+        protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
+        {
+            e.TextColor = e.Item.Enabled ? Theme.Value : Theme.Note;
+            base.OnRenderItemText(e);
+        }
+
+        sealed class DarkColorTable : ProfessionalColorTable
+        {
+            public override Color MenuStripGradientBegin => Theme.NavBackground;
+            public override Color MenuStripGradientEnd => Theme.NavBackground;
+            public override Color MenuItemSelected => Theme.Selected;
+            public override Color MenuItemSelectedGradientBegin => Theme.Selected;
+            public override Color MenuItemSelectedGradientEnd => Theme.Selected;
+            public override Color MenuItemPressedGradientBegin => Theme.Selected;
+            public override Color MenuItemPressedGradientEnd => Theme.Selected;
+            public override Color MenuItemBorder => Theme.Selected;
+            public override Color MenuBorder => Theme.NavBorder;
+            public override Color ToolStripDropDownBackground => Theme.NavBackground;
+            public override Color ImageMarginGradientBegin => Theme.NavBackground;
+            public override Color ImageMarginGradientMiddle => Theme.NavBackground;
+            public override Color ImageMarginGradientEnd => Theme.NavBackground;
+            public override Color SeparatorDark => Theme.NavBorder;
+            public override Color SeparatorLight => Theme.SectionDivider;
+        }
+    }
+
     /// <summary>Left navigation list with icons, drawn like Speccy's.</summary>
     sealed class NavPanel : Panel
     {
@@ -378,12 +471,16 @@ namespace SysSpecs
             ("audio", "Audio", "nav_audio"),
             ("peripherals", "Peripherals", "nav_peripherals"),
             ("network", "Network", "nav_network"),
+            ("about", "About", "app_title"),
         };
 
         const int ListTop = 14, RowH = 25;
         static readonly SolidBrush SelectedBrush = new SolidBrush(Theme.Selected);
+        static readonly SolidBrush HoverBrush = new SolidBrush(Theme.NavHover);
+        static readonly SolidBrush AccentBrush = new SolidBrush(Theme.Accent);
         static readonly Pen BorderPen = new Pen(Theme.NavBorder);
         string _selected = "summary";
+        int _hoverIndex = -1;
 
         public event Action<string> Selecting;
 
@@ -402,6 +499,7 @@ namespace SysSpecs
         public NavPanel()
         {
             DoubleBuffered = true;
+            ResizeRedraw = true;
             BackColor = Theme.NavBackground;
         }
 
@@ -411,11 +509,20 @@ namespace SysSpecs
             g.Clear(BackColor);
             var flags = TextFormatFlags.NoPadding | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine;
             int y = ListTop;
-            foreach (var entry in Entries)
+            for (int i = 0; i < Entries.Length; i++)
             {
+                var entry = Entries[i];
                 var row = new Rectangle(4, y, Width - 8, RowH - 1);
                 bool sel = entry.Key == _selected;
-                if (sel) g.FillRectangle(SelectedBrush, row);
+                if (sel)
+                {
+                    g.FillRectangle(SelectedBrush, row);
+                    g.FillRectangle(AccentBrush, 4, y + 2, 3, RowH - 5);
+                }
+                else if (i == _hoverIndex)
+                {
+                    g.FillRectangle(HoverBrush, row);
+                }
                 var icon = IconCache.Get(entry.Icon);
                 if (icon != null) g.DrawImage(icon, 12, y + 4, 16, 16);
                 TextRenderer.DrawText(g, entry.Text, Theme.UiFont, new Rectangle(38, y, Width - 40, RowH), sel ? Color.White : Theme.Header, flags);
@@ -424,34 +531,81 @@ namespace SysSpecs
             g.DrawLine(BorderPen, Width - 1, 0, Width - 1, Height);
         }
 
+        int IndexAt(int y)
+        {
+            if (y < ListTop) return -1;
+            int index = (y - ListTop) / RowH;
+            return index >= 0 && index < Entries.Length ? index : -1;
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            int idx = IndexAt(e.Y);
+            if (idx != _hoverIndex)
+            {
+                _hoverIndex = idx;
+                Cursor = idx >= 0 ? Cursors.Hand : Cursors.Default;
+                Invalidate();
+            }
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            if (_hoverIndex != -1)
+            {
+                _hoverIndex = -1;
+                Cursor = Cursors.Default;
+                Invalidate();
+            }
+        }
+
         protected override void OnMouseDown(MouseEventArgs e)
         {
             base.OnMouseDown(e);
-            int index = (e.Y - ListTop) / RowH;
-            if (e.Y < ListTop || index < 0 || index >= Entries.Length) return;
+            if (e.Button != MouseButtons.Left) return;
+            int index = IndexAt(e.Y);
+            if (index < 0) return;
             _selected = Entries[index].Key;
             Invalidate();
             Selecting?.Invoke(_selected);
         }
     }
 
-    /// <summary>Scrollable content panel. Draws sections and handles copy and admin hints.</summary>
+    /// <summary>Scrollable content panel with a subtle custom vertical scrollbar (no default Windows scrollbars).</summary>
     sealed class InfoView : Panel
     {
         readonly List<Hit> _hits = new List<Hit>();
         List<Section> _sections = new List<Section>();
         Hit _rightHit;
+        Hit _hoverHit;
         readonly ContextMenuStrip _menu = new ContextMenuStrip();
         readonly ToolStripMenuItem _copyLine, _copySection, _copyAll;
 
+        // Custom vertical scrollbar state
+        static readonly SolidBrush ScrollNormalBrush = new SolidBrush(ColorTranslator.FromHtml("#636361"));
+        static readonly SolidBrush ScrollHoverBrush = new SolidBrush(ColorTranslator.FromHtml("#7D7D7A"));
+        static readonly SolidBrush ScrollDragBrush = new SolidBrush(ColorTranslator.FromHtml("#969693"));
+        const int ScrollHitW = 14;
+        const int ScrollMargin = 3;
+        int _scrollY;
+        int _contentH;
+        bool _scrollHover;
+        bool _scrollDragging;
+        int _dragStartY;
+        int _dragStartScroll;
+
         public event Action<string> Status;
         public event Action<Item> ElevateRequested;
+        public event Action<string> SectionClicked;
 
         public InfoView()
         {
             DoubleBuffered = true;
-            AutoScroll = true;
+            AutoScroll = false;
             BackColor = Theme.Background;
+            _menu.Renderer = new DarkMenuRenderer();
             _copyLine = new ToolStripMenuItem("Copy line", null, (s, e) => CopyLine());
             _copySection = new ToolStripMenuItem("Copy section", null, (s, e) => CopySectionOfHit());
             _copyAll = new ToolStripMenuItem("Copy all", null, (s, e) =>
@@ -470,20 +624,45 @@ namespace SysSpecs
         }
 
         bool _compact;
+        int MaxScrollY => Math.Max(0, _contentH - ClientSize.Height);
 
         public void SetSections(List<Section> sections, bool compact = false)
         {
             _sections = sections;
             _compact = compact;
+            _hoverHit = null;
+            _scrollY = 0;
+            UpdateScrollSize();
+            Invalidate();
+        }
+
+        public void RefreshContent()
+        {
             UpdateScrollSize();
             Invalidate();
         }
 
         void UpdateScrollSize()
         {
-            int h = ReportRenderer.MeasureHeight(_sections, ClientSize.Width, _compact);
-            AutoScrollMinSize = new Size(0, h);
+            _contentH = ReportRenderer.MeasureHeight(_sections, ClientSize.Width, _compact) + 8;
+            if (_scrollY > MaxScrollY) _scrollY = MaxScrollY;
+            if (_scrollY < 0) _scrollY = 0;
         }
+
+        Rectangle ThumbRect()
+        {
+            int max = MaxScrollY;
+            if (max <= 0 || ClientSize.Height <= 0) return Rectangle.Empty;
+            int trackH = Math.Max(1, ClientSize.Height - ScrollMargin * 2);
+            int thumbH = Math.Max(28, (int)((double)ClientSize.Height / _contentH * trackH));
+            thumbH = Math.Min(thumbH, trackH);
+            int range = Math.Max(1, trackH - thumbH);
+            int thumbY = ScrollMargin + (int)((double)_scrollY / max * range);
+            int barW = (_scrollHover || _scrollDragging) ? 8 : 6;
+            return new Rectangle(ClientSize.Width - barW - ScrollMargin, thumbY, barW, thumbH);
+        }
+
+        bool InScrollZone(Point p) => MaxScrollY > 0 && p.X >= ClientSize.Width - ScrollHitW;
 
         protected override void OnResize(EventArgs e)
         {
@@ -492,27 +671,152 @@ namespace SysSpecs
             Invalidate();
         }
 
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            base.OnMouseWheel(e);
+            if (MaxScrollY <= 0) return;
+            int delta = -(int)Math.Round(e.Delta / 120.0 * 48);
+            int next = Math.Max(0, Math.Min(MaxScrollY, _scrollY + delta));
+            if (next != _scrollY)
+            {
+                _scrollY = next;
+                Invalidate();
+            }
+        }
+
         protected override void OnPaint(PaintEventArgs e)
         {
             var g = e.Graphics;
             g.Clear(BackColor);
             g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
             _hits.Clear();
-            ReportRenderer.Draw(g, _sections, ClientSize.Width, _hits, ReportRenderer.Top + AutoScrollPosition.Y, _compact);
+            int drawW = MaxScrollY > 0 ? ClientSize.Width - ScrollHitW : ClientSize.Width;
+            ReportRenderer.Draw(g, _sections, drawW, _hits, ReportRenderer.Top - _scrollY, _compact, 0, _hoverHit);
+
+            var thumb = ThumbRect();
+            if (!thumb.IsEmpty)
+            {
+                var brush = _scrollDragging ? ScrollDragBrush : (_scrollHover ? ScrollHoverBrush : ScrollNormalBrush);
+                g.FillRectangle(brush, thumb);
+            }
         }
 
         Hit HitAt(Point p) => _hits.FirstOrDefault(h => h.Rect.Contains(p));
 
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            if (_scrollDragging)
+            {
+                int max = MaxScrollY;
+                if (max > 0)
+                {
+                    int trackH = Math.Max(1, ClientSize.Height - ScrollMargin * 2);
+                    int thumbH = Math.Min(trackH, Math.Max(28, (int)((double)ClientSize.Height / _contentH * trackH)));
+                    int range = Math.Max(1, trackH - thumbH);
+                    int next = _dragStartScroll + (int)((double)(e.Y - _dragStartY) / range * max);
+                    next = Math.Max(0, Math.Min(max, next));
+                    if (next != _scrollY)
+                    {
+                        _scrollY = next;
+                        Invalidate();
+                    }
+                }
+                return;
+            }
+
+            bool overScroll = InScrollZone(e.Location);
+            if (overScroll != _scrollHover)
+            {
+                _scrollHover = overScroll;
+                if (overScroll)
+                {
+                    _hoverHit = null;
+                    Cursor = Cursors.Default;
+                }
+                Invalidate();
+            }
+            if (overScroll) return;
+
+            var hit = HitAt(e.Location);
+            bool changed = hit?.Section != _hoverHit?.Section || hit?.Item != _hoverHit?.Item;
+            if (changed)
+            {
+                _hoverHit = hit;
+                bool clickable = (hit?.Item != null && hit.Item.NeedsAdmin) || (_compact && hit != null && hit.Item == null);
+                Cursor = clickable ? Cursors.Hand : Cursors.Default;
+                Invalidate();
+            }
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            bool dirty = false;
+            if (_hoverHit != null) { _hoverHit = null; dirty = true; }
+            if (_scrollHover) { _scrollHover = false; dirty = true; }
+            if (dirty)
+            {
+                Cursor = Cursors.Default;
+                Invalidate();
+            }
+        }
+
         protected override void OnMouseDown(MouseEventArgs e)
         {
             base.OnMouseDown(e);
+            Focus();
+            if (e.Button == MouseButtons.Left && InScrollZone(e.Location))
+            {
+                var thumb = ThumbRect();
+                if (!thumb.IsEmpty)
+                {
+                    if (e.Y >= thumb.Top && e.Y <= thumb.Bottom)
+                    {
+                        _scrollDragging = true;
+                        _dragStartY = e.Y;
+                        _dragStartScroll = _scrollY;
+                    }
+                    else
+                    {
+                        // Jump to clicked position on track
+                        int trackH = Math.Max(1, ClientSize.Height - ScrollMargin * 2);
+                        int range = Math.Max(1, trackH - thumb.Height);
+                        double ratio = (double)(e.Y - ScrollMargin - thumb.Height / 2) / range;
+                        _scrollY = Math.Max(0, Math.Min(MaxScrollY, (int)(ratio * MaxScrollY)));
+                        _scrollDragging = true;
+                        _dragStartY = e.Y;
+                        _dragStartScroll = _scrollY;
+                    }
+                    Capture = true;
+                    Invalidate();
+                }
+                return;
+            }
+
             var hit = HitAt(e.Location);
-            if (e.Button == MouseButtons.Left && hit?.Item != null && hit.Item.NeedsAdmin)
-                ElevateRequested?.Invoke(hit.Item);
+            if (e.Button == MouseButtons.Left && hit != null)
+            {
+                if (hit.Item != null && hit.Item.NeedsAdmin)
+                    ElevateRequested?.Invoke(hit.Item);
+                else if (_compact && hit.Item == null && !string.IsNullOrEmpty(hit.Section?.Key))
+                    SectionClicked?.Invoke(hit.Section.Key);
+            }
             if (e.Button == MouseButtons.Right)
             {
                 _rightHit = hit;
                 _menu.Show(this, e.Location);
+            }
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            if (_scrollDragging)
+            {
+                _scrollDragging = false;
+                Capture = false;
+                Invalidate();
             }
         }
 

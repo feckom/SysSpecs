@@ -48,6 +48,7 @@ namespace SysSpecs
                 case "audio": return "sec_audio";
                 case "peripherals": return "nav_peripherals";
                 case "network": return "nav_network";
+                case "about": return "app_title";
                 default: return "nav_summary";
             }
         }

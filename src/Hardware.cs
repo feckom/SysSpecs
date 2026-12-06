@@ -33,46 +33,64 @@ namespace SysSpecs
 
         // ---------- WMI helpers ----------
 
-        static List<ManagementObject> Query(string wql, string scope = @"root\cimv2")
+        static List<Dictionary<string, object>> Query(string wql, string scope = @"root\cimv2")
         {
-            var list = new List<ManagementObject>();
+            var list = new List<Dictionary<string, object>>();
             try
             {
                 using (var s = new ManagementObjectSearcher(scope, wql, new EnumerationOptions { DirectRead = true, ReturnImmediately = false }))
-                    foreach (ManagementObject m in s.Get()) list.Add(m);
+                using (var results = s.Get())
+                {
+                    foreach (ManagementBaseObject m in results)
+                    {
+                        try
+                        {
+                            var row = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+                            foreach (PropertyData prop in m.Properties)
+                                row[prop.Name] = prop.Value;
+                            list.Add(row);
+                        }
+                        finally
+                        {
+                            m.Dispose();
+                        }
+                    }
+                }
             }
             catch { }
             return list;
         }
 
-        static string Str(ManagementBaseObject o, string p)
+        static object Val(Dictionary<string, object> o, string p) => o != null && o.TryGetValue(p, out var v) ? v : null;
+
+        static string Str(Dictionary<string, object> o, string p)
         {
-            try { return (o[p]?.ToString() ?? "").Trim(); } catch { return ""; }
+            try { return (Val(o, p)?.ToString() ?? "").Trim(); } catch { return ""; }
         }
 
-        static string StrArr(ManagementBaseObject o, string p)
+        static string StrArr(Dictionary<string, object> o, string p)
         {
             try
             {
-                if (o[p] is string[] arr) return string.Join(", ", arr.Where(a => !string.IsNullOrWhiteSpace(a)));
+                if (Val(o, p) is string[] arr) return string.Join(", ", arr.Where(a => !string.IsNullOrWhiteSpace(a)));
                 return Str(o, p);
             }
             catch { return ""; }
         }
 
-        static double Num(ManagementBaseObject o, string p)
+        static double Num(Dictionary<string, object> o, string p)
         {
-            try { return o[p] == null ? 0 : Convert.ToDouble(o[p]); } catch { return 0; }
+            try { var v = Val(o, p); return v == null ? 0 : Convert.ToDouble(v); } catch { return 0; }
         }
 
-        static bool Bool(ManagementBaseObject o, string p)
+        static bool Bool(Dictionary<string, object> o, string p)
         {
-            try { return o[p] != null && Convert.ToBoolean(o[p]); } catch { return false; }
+            try { var v = Val(o, p); return v != null && Convert.ToBoolean(v); } catch { return false; }
         }
 
-        static DateTime? WmiDate(ManagementBaseObject o, string p)
+        static DateTime? WmiDate(Dictionary<string, object> o, string p)
         {
-            try { return o[p] == null ? (DateTime?)null : ManagementDateTimeConverter.ToDateTime(o[p].ToString()); }
+            try { var v = Val(o, p); return v == null ? (DateTime?)null : ManagementDateTimeConverter.ToDateTime(v.ToString()); }
             catch { return null; }
         }
 
@@ -140,7 +158,9 @@ namespace SysSpecs
             foreach (var o in Query("SELECT Caption,Version,BuildNumber,OSArchitecture,InstallDate,LastBootUpTime,SerialNumber,RegisteredUser,OSLanguage,CodeSet,CountryCode,WindowsDirectory,SystemDrive,TotalVisibleMemorySize,FreePhysicalMemory FROM Win32_OperatingSystem"))
             {
                 os.Items.Add(Line(Join(Str(o, "Caption"), Str(o, "OSArchitecture")), true));
-                os.Items.Add(Line("Version " + Str(o, "Version") + "   Build " + Str(o, "BuildNumber") + "." + ubr + "   Feature update: " + displayVer));
+                string build = Str(o, "BuildNumber") + (string.IsNullOrEmpty(ubr) ? "" : "." + ubr);
+                string feat = string.IsNullOrEmpty(displayVer) ? "" : "   Feature update: " + displayVer;
+                os.Items.Add(Line("Version " + Str(o, "Version") + "   Build " + build + feat));
                 os.Items.Add(Line("Edition: " + editionId + "   Product name: " + productName));
                 os.Items.Add(Line("Language code: " + Str(o, "OSLanguage") + "   Code page: " + Str(o, "CodeSet") + "   Country code: " + Str(o, "CountryCode")));
                 os.Items.Add(Line("Windows folder: " + Str(o, "WindowsDirectory") + "   System drive: " + Str(o, "SystemDrive")));
@@ -172,7 +192,8 @@ namespace SysSpecs
             foreach (var p in Query("SELECT Name,Manufacturer,MaxClockSpeed,CurrentClockSpeed,NumberOfCores,NumberOfLogicalProcessors,L2CacheSize,L3CacheSize,L2CacheSpeed,SocketDesignation,Architecture,Family,Stepping,VirtualizationFirmwareEnabled,VMMonitorModeExtensions,Revision,LoadPercentage,AddressWidth,DataWidth,ProcessorType,Status,CurrentVoltage,PowerManagementSupported,ProcessorId FROM Win32_Processor"))
             {
                 string name = Str(p, "Name");
-                if (!name.Contains("@")) name += " @ " + (Num(p, "MaxClockSpeed") / 1000.0).ToString("0.00") + "GHz";
+                double maxClock = Num(p, "MaxClockSpeed");
+                if (!name.Contains("@") && maxClock > 0) name += " @ " + (maxClock / 1000.0).ToString("0.00") + "GHz";
                 cpu.Items.Add(new Item { Text = name, TempKey = "cpu", InSummary = true });
                 cpu.Items.Add(Line("Manufacturer: " + Str(p, "Manufacturer") + "   Socket: " + Str(p, "SocketDesignation")));
                 cpu.Items.Add(Line("Architecture: " + ArchName(Num(p, "Architecture")) + "   Address width: " + Num(p, "AddressWidth") + "-bit   Data width: " + Num(p, "DataWidth") + "-bit"));
@@ -222,7 +243,11 @@ namespace SysSpecs
                 ram.Items.Add(Line(Str(m, "DeviceLocator") + " " + Str(m, "BankLabel") + ": " + (Num(m, "Capacity") / GiB).ToString("0") + " GB " + Str(m, "Manufacturer")));
                 ram.Items.Add(Sub("Part number: " + Str(m, "PartNumber") + "   Serial: " + Str(m, "SerialNumber")));
                 ram.Items.Add(Sub("Speed: " + Num(m, "ConfiguredClockSpeed") + " MT/s configured, " + Num(m, "Speed") + " MT/s rated"));
-                ram.Items.Add(Sub("Voltage: " + (Num(m, "ConfiguredVoltage") / 1000.0).ToString("0.00") + " V (min " + (Num(m, "MinVoltage") / 1000.0).ToString("0.00") + ", max " + (Num(m, "MaxVoltage") / 1000.0).ToString("0.00") + ")   Data width: " + Num(m, "DataWidth") + " bit"));
+                double vCfg = Num(m, "ConfiguredVoltage"), vMin = Num(m, "MinVoltage"), vMax = Num(m, "MaxVoltage");
+                string voltStr = vCfg > 0
+                    ? "Voltage: " + (vCfg / 1000.0).ToString("0.00") + " V" + (vMin > 0 || vMax > 0 ? " (min " + (vMin / 1000.0).ToString("0.00") + ", max " + (vMax / 1000.0).ToString("0.00") + ")" : "") + "   "
+                    : "";
+                ram.Items.Add(Sub(voltStr + "Data width: " + Num(m, "DataWidth") + " bit"));
             }
             return ram;
         }
@@ -236,7 +261,10 @@ namespace SysSpecs
                 mb.Items.Add(Line("Version: " + Str(b, "Version")));
             }
             foreach (var e in Query("SELECT ChassisTypes,Manufacturer,Model,SerialNumber,SMBIOSAssetTag,SecurityStatus FROM Win32_SystemEnclosure"))
-                mb.Items.Add(Line("Chassis: " + ChassisName(e) + " (" + Str(e, "Manufacturer") + " " + Str(e, "Model") + ")"));
+            {
+                string extra = Join(Str(e, "Manufacturer"), Str(e, "Model"));
+                mb.Items.Add(Line("Chassis: " + ChassisName(e) + (string.IsNullOrEmpty(extra) ? "" : " (" + extra + ")")));
+            }
             foreach (var bios in Query("SELECT Manufacturer,SMBIOSBIOSVersion,ReleaseDate,SMBIOSMajorVersion,SMBIOSMinorVersion,Version,PrimaryBIOS,CurrentLanguage,BIOSVersion FROM Win32_BIOS"))
             {
                 var rel = WmiDate(bios, "ReleaseDate");
@@ -275,11 +303,15 @@ namespace SysSpecs
                 if (dd.HasValue) gpu.Items.Add(Sub("Driver date: " + dd.Value.ToString("yyyy-MM-dd")));
                 if (Num(v, "CurrentHorizontalResolution") > 0)
                     gpu.Items.Add(Line("Mode: " + Num(v, "CurrentHorizontalResolution") + "x" + Num(v, "CurrentVerticalResolution") + " @ " + Num(v, "CurrentRefreshRate") + " Hz, " + Num(v, "CurrentBitsPerPixel") + " bpp"));
-                gpu.Items.Add(Sub("Refresh range: " + Num(v, "MinRefreshRate") + "-" + Num(v, "MaxRefreshRate") + " Hz   PNP ID: " + Str(v, "PNPDeviceID")));
+                double minHz = Num(v, "MinRefreshRate"), maxHz = Num(v, "MaxRefreshRate");
+                string hzPart = (minHz > 0 || maxHz > 0) ? "Refresh range: " + minHz + "-" + maxHz + " Hz   " : "";
+                gpu.Items.Add(Sub(hzPart + "PNP ID: " + Str(v, "PNPDeviceID")));
             }
             foreach (var mon in monitors)
             {
-                gpu.Items.Add(Line("Monitor: " + Str(mon, "Name") + " (" + Num(mon, "ScreenWidth") + "x" + Num(mon, "ScreenHeight") + ")"));
+                double mw = Num(mon, "ScreenWidth"), mh = Num(mon, "ScreenHeight");
+                string res = (mw > 0 && mh > 0) ? " (" + mw + "x" + mh + ")" : "";
+                gpu.Items.Add(Line("Monitor: " + Str(mon, "Name") + res));
                 gpu.Items.Add(Sub("Manufacturer: " + Str(mon, "MonitorManufacturer") + "   DPI: " + Num(mon, "PixelsPerXLogicalInch") + "x" + Num(mon, "PixelsPerYLogicalInch") + "   Status: " + Str(mon, "Status")));
             }
             return gpu;
@@ -389,7 +421,7 @@ namespace SysSpecs
         static Section NetworkSection()
         {
             var net = new Section { Key = "network", Title = "Network" };
-            var configs = new Dictionary<int, ManagementObject>();
+            var configs = new Dictionary<int, Dictionary<string, object>>();
             foreach (var c in Query("SELECT Index,IPAddress,IPSubnet,DefaultIPGateway,DNSServerSearchOrder,DHCPEnabled,DHCPServer,MACAddress,IPEnabled FROM Win32_NetworkAdapterConfiguration WHERE IPEnabled=TRUE"))
                 configs[(int)Num(c, "Index")] = c;
             foreach (var n in Query("SELECT Index,Name,NetConnectionID,MACAddress,NetConnectionStatus,Speed,AdapterType,Manufacturer,PhysicalAdapter FROM Win32_NetworkAdapter WHERE PhysicalAdapter=TRUE OR NetConnectionStatus=2"))
@@ -511,11 +543,11 @@ namespace SysSpecs
             }
         }
 
-        static string ChassisName(ManagementBaseObject e)
+        static string ChassisName(Dictionary<string, object> e)
         {
             try
             {
-                var types = e["ChassisTypes"] as ushort[];
+                var types = Val(e, "ChassisTypes") as ushort[];
                 if (types == null || types.Length == 0) return "unknown";
                 switch (types[0])
                 {
@@ -542,6 +574,8 @@ namespace SysSpecs
     public sealed class SensorReader : IDisposable
     {
         readonly Computer _computer;
+        readonly object _lock = new object();
+        bool _disposed;
         public bool Available { get; private set; }
 
         public SensorReader()
@@ -559,17 +593,20 @@ namespace SysSpecs
         public Dictionary<string, double> Read()
         {
             var result = new Dictionary<string, double>();
-            if (!Available) return result;
-            int disk = 0;
-            try
+            lock (_lock)
             {
-                foreach (var hw in _computer.Hardware)
+                if (!Available || _disposed) return result;
+                int disk = 0;
+                try
                 {
-                    hw.Update();
-                    Walk(hw, result, ref disk);
+                    foreach (var hw in _computer.Hardware)
+                    {
+                        hw.Update();
+                        Walk(hw, result, ref disk);
+                    }
                 }
+                catch { }
             }
-            catch { }
 
             // CPU and drive temperatures need administrator rights; without them, don't show them.
             if (!HardwareInfo.IsAdmin())
@@ -600,6 +637,7 @@ namespace SysSpecs
                     }
                 case HardwareType.GpuNvidia:
                 case HardwareType.GpuAmd:
+                case HardwareType.GpuIntel:
                     {
                         var pick = hw.Sensors.FirstOrDefault(s => s.SensorType == SensorType.Temperature && s.Value.HasValue && s.Name.Contains("Core"))
                                    ?? hw.Sensors.FirstOrDefault(s => s.SensorType == SensorType.Temperature && s.Value.HasValue);
@@ -618,7 +656,12 @@ namespace SysSpecs
 
         public void Dispose()
         {
-            try { _computer.Close(); } catch { }
+            lock (_lock)
+            {
+                if (_disposed) return;
+                _disposed = true;
+                try { _computer.Close(); } catch { }
+            }
         }
     }
 }
