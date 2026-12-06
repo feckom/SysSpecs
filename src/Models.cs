@@ -22,6 +22,24 @@ namespace SysSpecs
 
         /// <summary>Line is shown in the Summary view.</summary>
         public bool InSummary { get; set; }
+
+        /// <summary>Line is only shown in the Summary view (detail view uses Tables instead).</summary>
+        public bool SummaryOnly { get; set; }
+    }
+
+    public sealed class TableRow
+    {
+        public List<string> Cells { get; set; } = new List<string>();
+        public string TempKey { get; set; }
+        public double? Temp { get; set; }
+        public int TempCol { get; set; } = -1;
+    }
+
+    public sealed class TableBlock
+    {
+        public string Title { get; set; } = "";
+        public List<string> Columns { get; set; } = new List<string>();
+        public List<TableRow> Rows { get; set; } = new List<TableRow>();
     }
 
     public sealed class Section
@@ -29,6 +47,7 @@ namespace SysSpecs
         public string Key { get; set; } = "";
         public string Title { get; set; } = "";
         public List<Item> Items { get; set; } = new List<Item>();
+        public List<TableBlock> Tables { get; set; } = new List<TableBlock>();
 
         [JsonIgnore]
         public string Icon => IconFor(Key);

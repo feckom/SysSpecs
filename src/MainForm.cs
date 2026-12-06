@@ -276,7 +276,7 @@ namespace SysSpecs
             if (!force && WindowState == FormWindowState.Maximized) return;
             if (force && WindowState == FormWindowState.Maximized) WindowState = FormWindowState.Normal;
             var summary = ViewFor("summary");
-            int contentW = Math.Max(520, ReportRenderer.MeasureWidth(summary) + 60);
+            int contentW = Math.Max(520, ReportRenderer.MeasureWidth(summary, true) + 60);
             int contentH = ReportRenderer.MeasureHeight(summary, contentW, true) + 16;
             var screen = Screen.FromControl(this).WorkingArea;
             int w = Math.Min(_nav.Width + contentW, screen.Width - 40);
@@ -618,7 +618,7 @@ namespace SysSpecs
             _menu.Items.AddRange(new ToolStripItem[] { _copyLine, _copySection, new ToolStripSeparator(), _copyAll });
             _menu.Opening += (s, e) =>
             {
-                _copyLine.Enabled = _rightHit?.Item != null;
+                _copyLine.Enabled = _rightHit?.Item != null || _rightHit?.Row != null;
                 _copySection.Enabled = _rightHit != null;
             };
         }
@@ -739,11 +739,11 @@ namespace SysSpecs
             if (overScroll) return;
 
             var hit = HitAt(e.Location);
-            bool changed = hit?.Section != _hoverHit?.Section || hit?.Item != _hoverHit?.Item;
+            bool changed = hit?.Section != _hoverHit?.Section || hit?.Item != _hoverHit?.Item || hit?.Row != _hoverHit?.Row;
             if (changed)
             {
                 _hoverHit = hit;
-                bool clickable = (hit?.Item != null && hit.Item.NeedsAdmin) || (_compact && hit != null && hit.Item == null);
+                bool clickable = (hit?.Item != null && hit.Item.NeedsAdmin) || (_compact && hit != null && hit.Item == null && hit.Row == null);
                 Cursor = clickable ? Cursors.Hand : Cursors.Default;
                 Invalidate();
             }
@@ -822,8 +822,7 @@ namespace SysSpecs
 
         void CopyLine()
         {
-            if (_rightHit?.Item == null) return;
-            var txt = ReportRenderer.LineText(_rightHit.Item);
+            string txt = _rightHit?.Item != null ? ReportRenderer.LineText(_rightHit.Item) : _rightHit?.CopyText;
             if (string.IsNullOrEmpty(txt)) return;
             try { Clipboard.SetText(txt); Status?.Invoke("Copied line to clipboard"); }
             catch { Status?.Invoke("Clipboard is busy, could not copy"); }

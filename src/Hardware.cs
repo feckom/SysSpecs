@@ -61,6 +61,54 @@ namespace SysSpecs
             return list;
         }
 
+        /// <summary>Strips control and non-ASCII junk bytes that some SPD chips report.</summary>
+        static string Clean(string s)
+        {
+            var sb = new System.Text.StringBuilder();
+            foreach (char ch in s) sb.Append(ch >= 32 && ch < 127 ? ch : ' ');
+            return sb.ToString().Trim();
+        }
+
+        static string AssocName(double a)
+        {
+            switch ((int)a)
+            {
+                case 3: return "Direct mapped";
+                case 4: return "2-way";
+                case 5: return "4-way";
+                case 6: return "Fully associative";
+                case 7: return "8-way";
+                case 8: return "16-way";
+                case 9: return "12-way";
+                case 10: return "24-way";
+                default: return a > 0 ? a.ToString("0") : "";
+            }
+        }
+
+        /// <summary>WMI AdapterRAM is a 32-bit value (max 4 GB); the real size is in the driver registry key.</summary>
+        static double GpuMemoryFromRegistry(string name)
+        {
+            try
+            {
+                using (var cls = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"))
+                {
+                    if (cls == null) return 0;
+                    foreach (var sub in cls.GetSubKeyNames())
+                    {
+                        using (var k = cls.OpenSubKey(sub))
+                        {
+                            if (k == null || !string.Equals(k.GetValue("DriverDesc") as string, name, StringComparison.OrdinalIgnoreCase)) continue;
+                            var v = k.GetValue("HardwareInformation.qwMemorySize");
+                            if (v is long l) return l;
+                            if (v is byte[] b && b.Length >= 8) return BitConverter.ToInt64(b, 0);
+                        }
+                    }
+                }
+            }
+            catch { }
+            return 0;
+        }
+
         static object Val(Dictionary<string, object> o, string p) => o != null && o.TryGetValue(p, out var v) ? v : null;
 
         static string Str(Dictionary<string, object> o, string p)
@@ -104,21 +152,50 @@ namespace SysSpecs
 
         static Item Line(string text, bool summary = false) => new Item { Text = text, InSummary = summary };
 
+        static Item SumLine(string text, string tempKey = null) => new Item { Text = text, TempKey = tempKey, InSummary = true, SummaryOnly = true };
+
+        static TableRow Kv(string key, string value, string tempKey = null) => new TableRow
+        {
+            Cells = new List<string> { key, value ?? "" },
+            TempKey = tempKey,
+            TempCol = string.IsNullOrEmpty(tempKey) ? -1 : 1
+        };
+
+        static TableRow Row(params string[] cells) => new TableRow { Cells = cells.Select(c => c ?? "").ToList() };
+
+        static TableRow TempRow(string tempKey, int tempCol, params string[] cells) => new TableRow
+        {
+            Cells = cells.Select(c => c ?? "").ToList(),
+            TempKey = tempKey,
+            TempCol = tempCol
+        };
+
         /// <summary>Indented detail line (sub-item of the previous line).</summary>
         static Item Sub(string text) => new Item { Text = "      " + text };
 
         // ---------- temperatures ----------
 
-        /// <summary>Fills temperature values into the items.</summary>
+        /// <summary>Fills temperature values into the items and table rows.</summary>
         public static void ApplyTemperatures(List<Section> sections, Dictionary<string, double> values)
         {
             foreach (var sec in sections)
+            {
                 foreach (var it in sec.Items)
                 {
                     if (string.IsNullOrEmpty(it.TempKey)) continue;
                     if (it.TempKey.StartsWith("note:")) it.Hidden = true;
                     else it.Temp = values.TryGetValue(it.TempKey, out var t) ? t : (double?)null;
                 }
+                if (sec.Tables != null)
+                {
+                    foreach (var tbl in sec.Tables)
+                        foreach (var row in tbl.Rows)
+                        {
+                            if (string.IsNullOrEmpty(row.TempKey)) continue;
+                            row.Temp = values.TryGetValue(row.TempKey, out var t) ? t : (double?)null;
+                        }
+                }
+            }
         }
 
         // ---------- collection ----------
@@ -155,62 +232,76 @@ namespace SysSpecs
             }
             catch { }
 
+            var tbl = new TableBlock();
             foreach (var o in Query("SELECT Caption,Version,BuildNumber,OSArchitecture,InstallDate,LastBootUpTime,SerialNumber,RegisteredUser,OSLanguage,CodeSet,CountryCode,WindowsDirectory,SystemDrive,TotalVisibleMemorySize,FreePhysicalMemory FROM Win32_OperatingSystem"))
             {
-                os.Items.Add(Line(Join(Str(o, "Caption"), Str(o, "OSArchitecture")), true));
+                string title = Join(Str(o, "Caption"), Str(o, "OSArchitecture"));
+                os.Items.Add(SumLine(title));
+                tbl.Rows.Add(Kv("Operating System", title));
                 string build = Str(o, "BuildNumber") + (string.IsNullOrEmpty(ubr) ? "" : "." + ubr);
-                string feat = string.IsNullOrEmpty(displayVer) ? "" : "   Feature update: " + displayVer;
-                os.Items.Add(Line("Version " + Str(o, "Version") + "   Build " + build + feat));
-                os.Items.Add(Line("Edition: " + editionId + "   Product name: " + productName));
-                os.Items.Add(Line("Language code: " + Str(o, "OSLanguage") + "   Code page: " + Str(o, "CodeSet") + "   Country code: " + Str(o, "CountryCode")));
-                os.Items.Add(Line("Windows folder: " + Str(o, "WindowsDirectory") + "   System drive: " + Str(o, "SystemDrive")));
+                tbl.Rows.Add(Kv("Version", Str(o, "Version") + " (Build " + build + ")" + (string.IsNullOrEmpty(displayVer) ? "" : ", " + displayVer)));
+                if (!string.IsNullOrEmpty(editionId) || !string.IsNullOrEmpty(productName))
+                    tbl.Rows.Add(Kv("Edition", Join(editionId, string.IsNullOrEmpty(productName) ? "" : "(" + productName + ")")));
+                tbl.Rows.Add(Kv("Locale", "Language " + Str(o, "OSLanguage") + ", Code page " + Str(o, "CodeSet") + ", Country " + Str(o, "CountryCode")));
+                tbl.Rows.Add(Kv("Windows Folder", Str(o, "WindowsDirectory") + " (System drive " + Str(o, "SystemDrive") + ")"));
                 var installed = WmiDate(o, "InstallDate");
-                if (installed.HasValue) os.Items.Add(Line("Installed: " + installed.Value.ToString("yyyy-MM-dd HH:mm")));
+                if (installed.HasValue) tbl.Rows.Add(Kv("Installed", installed.Value.ToString("yyyy-MM-dd HH:mm")));
                 var boot = WmiDate(o, "LastBootUpTime");
                 if (boot.HasValue)
                 {
                     var up = DateTime.Now - boot.Value;
-                    os.Items.Add(Line("Last boot: " + boot.Value.ToString("yyyy-MM-dd HH:mm") + "   Uptime: " + (int)up.TotalDays + "d " + up.Hours + "h " + up.Minutes + "m"));
+                    tbl.Rows.Add(Kv("Last Boot", boot.Value.ToString("yyyy-MM-dd HH:mm") + " (Uptime " + (int)up.TotalDays + "d " + up.Hours + "h " + up.Minutes + "m)"));
                 }
-                os.Items.Add(Line("Registered user: " + Str(o, "RegisteredUser")));
-                os.Items.Add(Line("Product ID: " + Str(o, "SerialNumber")));
+                tbl.Rows.Add(Kv("Registered User", Str(o, "RegisteredUser")));
+                tbl.Rows.Add(Kv("Product ID", Str(o, "SerialNumber")));
             }
             foreach (var cs in Query("SELECT Name,Domain,PartOfDomain,UserName,BootupState,DaylightInEffect,CurrentTimeZone FROM Win32_ComputerSystem"))
             {
-                os.Items.Add(Line("Computer name: " + Str(cs, "Name")));
-                os.Items.Add(Line((Bool(cs, "PartOfDomain") ? "Domain: " : "Workgroup: ") + Str(cs, "Domain")));
-                os.Items.Add(Line("Logged in: " + Str(cs, "UserName")));
-                os.Items.Add(Line("Time zone offset: " + Num(cs, "CurrentTimeZone") / 60 + " h   Daylight saving: " + (Bool(cs, "DaylightInEffect") ? "yes" : "no")));
+                tbl.Rows.Add(Kv("Computer Name", Str(cs, "Name")));
+                tbl.Rows.Add(Kv(Bool(cs, "PartOfDomain") ? "Domain" : "Workgroup", Str(cs, "Domain")));
+                tbl.Rows.Add(Kv("Logged In", Str(cs, "UserName")));
+                tbl.Rows.Add(Kv("Time Zone", "UTC" + (Num(cs, "CurrentTimeZone") >= 0 ? "+" : "") + (Num(cs, "CurrentTimeZone") / 60) + " h, Daylight saving: " + (Bool(cs, "DaylightInEffect") ? "yes" : "no")));
             }
-            os.Items.Add(Line("Process architecture: " + (Environment.Is64BitOperatingSystem ? "64-bit" : "32-bit") + "   Logical drives: " + Environment.GetLogicalDrives().Length));
+            tbl.Rows.Add(Kv("Architecture", (Environment.Is64BitOperatingSystem ? "64-bit" : "32-bit") + " (" + Environment.GetLogicalDrives().Length + " logical drives)"));
+            os.Tables.Add(tbl);
             return os;
         }
 
         static Section CpuSection()
         {
             var cpu = new Section { Key = "cpu", Title = "CPU" };
+            var infoTbl = new TableBlock();
             foreach (var p in Query("SELECT Name,Manufacturer,MaxClockSpeed,CurrentClockSpeed,NumberOfCores,NumberOfLogicalProcessors,L2CacheSize,L3CacheSize,L2CacheSpeed,SocketDesignation,Architecture,Family,Stepping,VirtualizationFirmwareEnabled,VMMonitorModeExtensions,Revision,LoadPercentage,AddressWidth,DataWidth,ProcessorType,Status,CurrentVoltage,PowerManagementSupported,ProcessorId FROM Win32_Processor"))
             {
                 string name = Str(p, "Name");
                 double maxClock = Num(p, "MaxClockSpeed");
                 if (!name.Contains("@") && maxClock > 0) name += " @ " + (maxClock / 1000.0).ToString("0.00") + "GHz";
-                cpu.Items.Add(new Item { Text = name, TempKey = "cpu", InSummary = true });
-                cpu.Items.Add(Line("Manufacturer: " + Str(p, "Manufacturer") + "   Socket: " + Str(p, "SocketDesignation")));
-                cpu.Items.Add(Line("Architecture: " + ArchName(Num(p, "Architecture")) + "   Address width: " + Num(p, "AddressWidth") + "-bit   Data width: " + Num(p, "DataWidth") + "-bit"));
-                cpu.Items.Add(Line("Family " + Num(p, "Family") + "   Model/stepping: " + Str(p, "Stepping") + "   Revision: " + Str(p, "Revision")));
-                cpu.Items.Add(Line(Num(p, "NumberOfCores") + " cores, " + Num(p, "NumberOfLogicalProcessors") + " threads"));
-                cpu.Items.Add(Line("Clock: " + Num(p, "CurrentClockSpeed") + " MHz now, " + Num(p, "MaxClockSpeed") + " MHz max   Load: " + Num(p, "LoadPercentage") + "%"));
-                cpu.Items.Add(Line("Cache: L2 " + (Num(p, "L2CacheSize") / 1024.0).ToString("0.#") + " MB, L3 " + (Num(p, "L3CacheSize") / 1024.0).ToString("0.#") + " MB   (L2 speed " + Num(p, "L2CacheSpeed") + " MHz)"));
-                cpu.Items.Add(Line("Virtualization in firmware: " + (Bool(p, "VirtualizationFirmwareEnabled") ? "Enabled" : "Disabled") + "   VM monitor extensions: " + (Bool(p, "VMMonitorModeExtensions") ? "Yes" : "No")));
-                cpu.Items.Add(Line("Power management: " + (Bool(p, "PowerManagementSupported") ? "supported" : "not supported") + "   Voltage: " + (Num(p, "CurrentVoltage") / 10.0).ToString("0.0") + " V   Status: " + Str(p, "Status")));
-                cpu.Items.Add(Line("Processor ID: " + Str(p, "ProcessorId")));
+                cpu.Items.Add(SumLine(name, "cpu"));
+                infoTbl.Rows.Add(Kv("Processor", name, "cpu"));
+                infoTbl.Rows.Add(Kv("Manufacturer", Str(p, "Manufacturer")));
+                infoTbl.Rows.Add(Kv("Socket", Str(p, "SocketDesignation")));
+                infoTbl.Rows.Add(Kv("Cores / Threads", Num(p, "NumberOfCores") + " cores, " + Num(p, "NumberOfLogicalProcessors") + " threads"));
+                infoTbl.Rows.Add(Kv("Clock Speed", Num(p, "CurrentClockSpeed") + " MHz current / " + Num(p, "MaxClockSpeed") + " MHz max (Load " + Num(p, "LoadPercentage") + "%)"));
+                infoTbl.Rows.Add(Kv("Architecture", ArchName(Num(p, "Architecture")) + " (" + Num(p, "AddressWidth") + "-bit address, " + Num(p, "DataWidth") + "-bit data)"));
+                infoTbl.Rows.Add(Kv("Family / Stepping", "Family " + Num(p, "Family") + (string.IsNullOrEmpty(Str(p, "Stepping")) ? "" : ", Stepping " + Str(p, "Stepping")) + (string.IsNullOrEmpty(Str(p, "Revision")) ? "" : ", Rev " + Str(p, "Revision"))));
+                infoTbl.Rows.Add(Kv("Virtualization", "Firmware: " + (Bool(p, "VirtualizationFirmwareEnabled") ? "Enabled" : "Disabled") + ", VMX: " + (Bool(p, "VMMonitorModeExtensions") ? "Yes" : "No")));
+                infoTbl.Rows.Add(Kv("Voltage / Status", (Num(p, "CurrentVoltage") / 10.0).ToString("0.0") + " V, " + Str(p, "Status") + " (Power mgmt: " + (Bool(p, "PowerManagementSupported") ? "yes" : "no") + ")"));
+                infoTbl.Rows.Add(Kv("Processor ID", Str(p, "ProcessorId")));
                 break;
             }
+            if (infoTbl.Rows.Count > 0) cpu.Tables.Add(infoTbl);
+
+            var cacheTbl = new TableBlock
+            {
+                Title = "Cache",
+                Columns = new List<string> { "Level", "Installed", "Max Size", "Associativity" }
+            };
             foreach (var c in Query("SELECT Level,InstalledSize,MaxCacheSize,Associativity,CacheType,WritePolicy FROM Win32_CacheMemory"))
             {
                 int lvl = (int)Num(c, "Level") - 2; // WMI: 3 = L1, 4 = L2, 5 = L3
-                cpu.Items.Add(Sub("L" + lvl + " cache: " + Num(c, "InstalledSize") + " KB installed, " + Num(c, "MaxCacheSize") + " KB max, associativity " + Num(c, "Associativity")));
+                cacheTbl.Rows.Add(Row("L" + lvl, Num(c, "InstalledSize") + " KB", Num(c, "MaxCacheSize") + " KB", AssocName(Num(c, "Associativity"))));
             }
+            if (cacheTbl.Rows.Count > 0) cpu.Tables.Add(cacheTbl);
             return cpu;
         }
 
@@ -226,61 +317,84 @@ namespace SysSpecs
             // DDR transfer rate (MT/s) is shown as the real clock (half), like Speccy does.
             if (speed > 0 && memType >= 21) speed /= 2;
             string channel = modules.Count >= 2 ? "Dual-Channel" : "Single-Channel";
-            ram.Items.Add(Line(totalGb.ToString("0.0") + "GB " + channel + " " + type + (speed > 0 ? " @ " + speed + "MHz" : ""), true));
+            string summaryText = totalGb.ToString("0.0") + "GB " + channel + " " + type + (speed > 0 ? " @ " + speed + "MHz" : "");
+            ram.Items.Add(SumLine(summaryText));
 
+            var sumTbl = new TableBlock();
+            sumTbl.Rows.Add(Kv("Total Memory", summaryText));
             foreach (var os in Query("SELECT TotalVisibleMemorySize,FreePhysicalMemory FROM Win32_OperatingSystem"))
             {
                 double total = Num(os, "TotalVisibleMemorySize") * 1024, free = Num(os, "FreePhysicalMemory") * 1024;
                 string pct = total > 0 ? " (" + ((total - free) / total * 100).ToString("0") + "%)" : "";
-                ram.Items.Add(Line("Usable: " + Size(total) + "   In use: " + Size(total - free) + pct + "   Free: " + Size(free)));
+                sumTbl.Rows.Add(Kv("Usage", Size(total - free) + " in use" + pct + ", " + Size(free) + " free of " + Size(total) + " usable"));
             }
             foreach (var arr in Query("SELECT MaxCapacity,MemoryDevices,Use FROM Win32_PhysicalMemoryArray"))
-                ram.Items.Add(Line("Maximum supported: " + (Num(arr, "MaxCapacity") / 1048576.0).ToString("0") + " GB in " + Num(arr, "MemoryDevices") + " slots"));
-            ram.Items.Add(Line("Modules installed: " + modules.Count + " (" + type + ")"));
+                sumTbl.Rows.Add(Kv("Maximum Supported", (Num(arr, "MaxCapacity") / 1048576.0).ToString("0") + " GB in " + Num(arr, "MemoryDevices") + " slots"));
+            sumTbl.Rows.Add(Kv("Modules Installed", modules.Count + (string.IsNullOrEmpty(type) ? "" : " (" + type + ")")));
+            ram.Tables.Add(sumTbl);
 
+            var modTbl = new TableBlock
+            {
+                Title = "Memory Modules",
+                Columns = new List<string> { "Slot", "Capacity", "Manufacturer", "Speed", "Voltage", "Width", "Part Number", "Serial" }
+            };
             foreach (var m in modules)
             {
-                ram.Items.Add(Line(Str(m, "DeviceLocator") + " " + Str(m, "BankLabel") + ": " + (Num(m, "Capacity") / GiB).ToString("0") + " GB " + Str(m, "Manufacturer")));
-                ram.Items.Add(Sub("Part number: " + Str(m, "PartNumber") + "   Serial: " + Str(m, "SerialNumber")));
-                ram.Items.Add(Sub("Speed: " + Num(m, "ConfiguredClockSpeed") + " MT/s configured, " + Num(m, "Speed") + " MT/s rated"));
-                double vCfg = Num(m, "ConfiguredVoltage"), vMin = Num(m, "MinVoltage"), vMax = Num(m, "MaxVoltage");
-                string voltStr = vCfg > 0
-                    ? "Voltage: " + (vCfg / 1000.0).ToString("0.00") + " V" + (vMin > 0 || vMax > 0 ? " (min " + (vMin / 1000.0).ToString("0.00") + ", max " + (vMax / 1000.0).ToString("0.00") + ")" : "") + "   "
-                    : "";
-                ram.Items.Add(Sub(voltStr + "Data width: " + Num(m, "DataWidth") + " bit"));
+                string slot = Join(Str(m, "DeviceLocator"), Str(m, "BankLabel"));
+                string cap = (Num(m, "Capacity") / GiB).ToString("0") + " GB";
+                string spd = Num(m, "ConfiguredClockSpeed") + " / " + Num(m, "Speed") + " MT/s";
+                double vCfg = Num(m, "ConfiguredVoltage");
+                string volt = vCfg > 0 ? (vCfg / 1000.0).ToString("0.00") + " V" : "n/a";
+                modTbl.Rows.Add(Row(slot, cap, Str(m, "Manufacturer"), spd, volt, Num(m, "DataWidth") + " bit", Clean(Str(m, "PartNumber")), Clean(Str(m, "SerialNumber"))));
             }
+            if (modTbl.Rows.Count > 0) ram.Tables.Add(modTbl);
             return ram;
         }
 
         static Section MotherboardSection()
         {
             var mb = new Section { Key = "mb", Title = "Motherboard" };
+            var boardTbl = new TableBlock { Title = "Board" };
             foreach (var b in Query("SELECT Manufacturer,Product,Version,SerialNumber FROM Win32_BaseBoard"))
             {
-                mb.Items.Add(Line(Join(Str(b, "Manufacturer"), Str(b, "Product")), true));
-                mb.Items.Add(Line("Version: " + Str(b, "Version")));
+                string title = Join(Str(b, "Manufacturer"), Str(b, "Product"));
+                mb.Items.Add(SumLine(title));
+                boardTbl.Rows.Add(Kv("Model", title));
+                if (!string.IsNullOrEmpty(Str(b, "Version")))
+                    boardTbl.Rows.Add(Kv("Version", Str(b, "Version")));
             }
             foreach (var e in Query("SELECT ChassisTypes,Manufacturer,Model,SerialNumber,SMBIOSAssetTag,SecurityStatus FROM Win32_SystemEnclosure"))
             {
                 string extra = Join(Str(e, "Manufacturer"), Str(e, "Model"));
-                mb.Items.Add(Line("Chassis: " + ChassisName(e) + (string.IsNullOrEmpty(extra) ? "" : " (" + extra + ")")));
+                boardTbl.Rows.Add(Kv("Chassis", ChassisName(e) + (string.IsNullOrEmpty(extra) ? "" : " (" + extra + ")")));
             }
+            if (boardTbl.Rows.Count > 0) mb.Tables.Add(boardTbl);
+
+            var biosTbl = new TableBlock { Title = "BIOS / UEFI" };
             foreach (var bios in Query("SELECT Manufacturer,SMBIOSBIOSVersion,ReleaseDate,SMBIOSMajorVersion,SMBIOSMinorVersion,Version,PrimaryBIOS,CurrentLanguage,BIOSVersion FROM Win32_BIOS"))
             {
                 var rel = WmiDate(bios, "ReleaseDate");
-                mb.Items.Add(Line("BIOS: " + Str(bios, "Manufacturer") + " " + Str(bios, "SMBIOSBIOSVersion") + (rel.HasValue ? "   (" + rel.Value.ToString("yyyy-MM-dd") + ")" : "")));
-                mb.Items.Add(Sub("SMBIOS " + Str(bios, "SMBIOSMajorVersion") + "." + Str(bios, "SMBIOSMinorVersion") + "   Language: " + Str(bios, "CurrentLanguage") + "   Primary: " + (Bool(bios, "PrimaryBIOS") ? "yes" : "no")));
+                biosTbl.Rows.Add(Kv("BIOS", Join(Str(bios, "Manufacturer"), Str(bios, "SMBIOSBIOSVersion")) + (rel.HasValue ? " (" + rel.Value.ToString("yyyy-MM-dd") + ")" : "")));
+                biosTbl.Rows.Add(Kv("SMBIOS", Str(bios, "SMBIOSMajorVersion") + "." + Str(bios, "SMBIOSMinorVersion") + " (Primary: " + (Bool(bios, "PrimaryBIOS") ? "yes" : "no") + ")"));
+                if (!string.IsNullOrEmpty(Str(bios, "CurrentLanguage")))
+                    biosTbl.Rows.Add(Kv("Language", Str(bios, "CurrentLanguage")));
             }
             int secureBoot = RegDword(@"SYSTEM\CurrentControlSet\Control\SecureBoot\State", "UEFISecureBootEnabled");
-            mb.Items.Add(Line("Firmware mode: " + (secureBoot >= 0 ? "UEFI" : "Legacy BIOS or unknown") + "   Secure Boot: " + (secureBoot == 1 ? "on" : secureBoot == 0 ? "off" : "unknown")));
+            biosTbl.Rows.Add(Kv("Firmware Mode", secureBoot >= 0 ? "UEFI" : "Legacy BIOS / unknown"));
+            biosTbl.Rows.Add(Kv("Secure Boot", secureBoot == 1 ? "On" : secureBoot == 0 ? "Off" : "Unknown"));
             foreach (var t in Query("SELECT SpecVersion,IsActivated_InitialValue,IsEnabled_InitialValue,ManufacturerIdTxt,ManufacturerVersion FROM Win32_Tpm", @"root\CIMV2\Security\MicrosoftTpm"))
-                mb.Items.Add(Line("TPM " + Str(t, "SpecVersion") + ": " + (Bool(t, "IsEnabled_InitialValue") ? "enabled" : "disabled") + ", " + (Bool(t, "IsActivated_InitialValue") ? "activated" : "not activated") + ", vendor " + Str(t, "ManufacturerIdTxt") + " " + Str(t, "ManufacturerVersion")));
+                biosTbl.Rows.Add(Kv("TPM " + Str(t, "SpecVersion"), (Bool(t, "IsEnabled_InitialValue") ? "Enabled" : "Disabled") + ", " + (Bool(t, "IsActivated_InitialValue") ? "activated" : "not activated") + " (" + Join(Str(t, "ManufacturerIdTxt"), Str(t, "ManufacturerVersion")) + ")"));
+            if (biosTbl.Rows.Count > 0) mb.Tables.Add(biosTbl);
+
+            var batTbl = new TableBlock { Title = "Battery" };
             foreach (var bat in Query("SELECT Name,EstimatedChargeRemaining,BatteryStatus,EstimatedRunTime,DesignCapacity,FullChargeCapacity,DeviceID,Chemistry,DesignVoltage FROM Win32_Battery"))
             {
-                mb.Items.Add(Line("Battery: " + Str(bat, "Name") + "   Charge: " + Num(bat, "EstimatedChargeRemaining") + "%   Status: " + BatteryStatus(Num(bat, "BatteryStatus"))));
-                mb.Items.Add(Sub("Design capacity: " + Num(bat, "DesignCapacity") + " mWh   Full charge: " + Num(bat, "FullChargeCapacity") + " mWh   Voltage: " + Num(bat, "DesignVoltage") + " mV"));
-                mb.Items.Add(Sub("Estimated runtime: " + (Num(bat, "EstimatedRunTime") == 71582788 ? "on AC power" : Num(bat, "EstimatedRunTime") + " min")));
+                batTbl.Rows.Add(Kv("Battery", Str(bat, "Name")));
+                batTbl.Rows.Add(Kv("Charge / Status", Num(bat, "EstimatedChargeRemaining") + "% (" + BatteryStatus(Num(bat, "BatteryStatus")) + ")"));
+                batTbl.Rows.Add(Kv("Capacity", "Design " + Num(bat, "DesignCapacity") + " mWh, Full " + Num(bat, "FullChargeCapacity") + " mWh"));
+                batTbl.Rows.Add(Kv("Voltage / Runtime", Num(bat, "DesignVoltage") + " mV, " + (Num(bat, "EstimatedRunTime") == 71582788 ? "on AC power" : Num(bat, "EstimatedRunTime") + " min")));
             }
+            if (batTbl.Rows.Count > 0) mb.Tables.Add(batTbl);
             return mb;
         }
 
@@ -292,28 +406,44 @@ namespace SysSpecs
             {
                 string name = Str(v, "Name");
                 double ram1 = Num(v, "AdapterRAM");
+                double realRam = GpuMemoryFromRegistry(name);
+                if (realRam > ram1) ram1 = realRam;
                 bool discrete = name.IndexOf("NVIDIA", StringComparison.OrdinalIgnoreCase) >= 0
                     || name.IndexOf("Radeon", StringComparison.OrdinalIgnoreCase) >= 0
                     || name.IndexOf("AMD", StringComparison.OrdinalIgnoreCase) >= 0
                     || name.IndexOf("Arc", StringComparison.OrdinalIgnoreCase) >= 0;
-                gpu.Items.Add(new Item { Text = name + (ram1 > 0 ? " (" + Size(ram1) + ")" : ""), TempKey = discrete ? "gpu" : null, InSummary = true });
-                gpu.Items.Add(Line("Vendor: " + Str(v, "AdapterCompatibility") + "   Processor: " + Str(v, "VideoProcessor")));
-                gpu.Items.Add(Line("Driver: " + Str(v, "DriverVersion") + "   Status: " + Str(v, "Status") + "   Memory type: " + VideoMemoryName(Num(v, "VideoMemoryType"))));
+                string title = name + (ram1 > 0 ? " (" + Size(ram1) + ")" : "");
+                string tempKey = discrete ? "gpu" : null;
+                gpu.Items.Add(SumLine(title, tempKey));
+
+                var cardTbl = new TableBlock { Title = name };
+                cardTbl.Rows.Add(Kv("Adapter", title, tempKey));
+                cardTbl.Rows.Add(Kv("Vendor / Processor", Str(v, "AdapterCompatibility") + " / " + Str(v, "VideoProcessor")));
                 var dd = WmiDate(v, "DriverDate");
-                if (dd.HasValue) gpu.Items.Add(Sub("Driver date: " + dd.Value.ToString("yyyy-MM-dd")));
+                cardTbl.Rows.Add(Kv("Driver", Str(v, "DriverVersion") + (dd.HasValue ? " (" + dd.Value.ToString("yyyy-MM-dd") + ")" : "") + " - " + Str(v, "Status")));
+                cardTbl.Rows.Add(Kv("Memory Type", VideoMemoryName(Num(v, "VideoMemoryType"))));
                 if (Num(v, "CurrentHorizontalResolution") > 0)
-                    gpu.Items.Add(Line("Mode: " + Num(v, "CurrentHorizontalResolution") + "x" + Num(v, "CurrentVerticalResolution") + " @ " + Num(v, "CurrentRefreshRate") + " Hz, " + Num(v, "CurrentBitsPerPixel") + " bpp"));
-                double minHz = Num(v, "MinRefreshRate"), maxHz = Num(v, "MaxRefreshRate");
-                string hzPart = (minHz > 0 || maxHz > 0) ? "Refresh range: " + minHz + "-" + maxHz + " Hz   " : "";
-                gpu.Items.Add(Sub(hzPart + "PNP ID: " + Str(v, "PNPDeviceID")));
+                {
+                    double minHz = Num(v, "MinRefreshRate"), maxHz = Num(v, "MaxRefreshRate");
+                    string range = (minHz > 0 || maxHz > 0) ? " (range " + minHz + "-" + maxHz + " Hz)" : "";
+                    cardTbl.Rows.Add(Kv("Mode", Num(v, "CurrentHorizontalResolution") + "x" + Num(v, "CurrentVerticalResolution") + " @ " + Num(v, "CurrentRefreshRate") + " Hz, " + Num(v, "CurrentBitsPerPixel") + " bpp" + range));
+                }
+                cardTbl.Rows.Add(Kv("PNP ID", Str(v, "PNPDeviceID")));
+                gpu.Tables.Add(cardTbl);
             }
+
+            var monTbl = new TableBlock
+            {
+                Title = "Monitors",
+                Columns = new List<string> { "Monitor", "Resolution", "DPI", "Manufacturer", "Status" }
+            };
             foreach (var mon in monitors)
             {
                 double mw = Num(mon, "ScreenWidth"), mh = Num(mon, "ScreenHeight");
-                string res = (mw > 0 && mh > 0) ? " (" + mw + "x" + mh + ")" : "";
-                gpu.Items.Add(Line("Monitor: " + Str(mon, "Name") + res));
-                gpu.Items.Add(Sub("Manufacturer: " + Str(mon, "MonitorManufacturer") + "   DPI: " + Num(mon, "PixelsPerXLogicalInch") + "x" + Num(mon, "PixelsPerYLogicalInch") + "   Status: " + Str(mon, "Status")));
+                string res = (mw > 0 && mh > 0) ? mw + "x" + mh : "n/a";
+                monTbl.Rows.Add(Row(Str(mon, "Name"), res, Num(mon, "PixelsPerXLogicalInch") + "x" + Num(mon, "PixelsPerYLogicalInch"), Str(mon, "MonitorManufacturer"), Str(mon, "Status")));
             }
+            if (monTbl.Rows.Count > 0) gpu.Tables.Add(monTbl);
             return gpu;
         }
 
@@ -329,6 +459,11 @@ namespace SysSpecs
                     physical[fn] = (Str(pd, "MediaType"), Num(pd, "BusType"), HealthName(Num(pd, "HealthStatus")), Str(pd, "OperationalStatus"));
             }
 
+            var drivesTbl = new TableBlock
+            {
+                Title = "Drives",
+                Columns = new List<string> { "Model", "Capacity", "Type", "Bus", "Health", "Temp", "Firmware", "Serial" }
+            };
             int diskIndex = 0;
             foreach (var d in Query("SELECT Model,Size,InterfaceType,FirmwareRevision,Partitions,SerialNumber,MediaType,BytesPerSector,TotalSectors,Manufacturer,Index,Status,Capabilities FROM Win32_DiskDrive"))
             {
@@ -349,21 +484,37 @@ namespace SysSpecs
                         case 7: bus = "USB"; break;
                     }
                 }
-                storage.Items.Add(new Item { Text = Size(Num(d, "Size")) + " " + model + " (" + bus + (ssd ? ", SSD" : ", HDD") + ")", TempKey = "disk" + diskIndex, InSummary = true });
-                storage.Items.Add(Sub("Manufacturer: " + Str(d, "Manufacturer") + "   Firmware: " + Str(d, "FirmwareRevision") + "   Serial: " + Str(d, "SerialNumber")));
-                storage.Items.Add(Sub("Health: " + (health == "" ? "unknown" : health) + "   Status: " + Str(d, "Status") + "   Partitions: " + Num(d, "Partitions") + "   Sector: " + Num(d, "BytesPerSector") + " B"));
+                string cap = Size(Num(d, "Size"));
+                string kind = ssd ? "SSD" : "HDD";
+                string tKey = "disk" + diskIndex;
+                storage.Items.Add(SumLine(cap + " " + model + " (" + bus + ", " + kind + ")", tKey));
+                drivesTbl.Rows.Add(TempRow(tKey, 5, model, cap, kind, bus, string.IsNullOrEmpty(health) ? Str(d, "Status") : health, "", Str(d, "FirmwareRevision"), Str(d, "SerialNumber").TrimEnd('.', ' ')));
                 diskIndex++;
             }
             if (diskIndex == 0) storage.Items.Add(Line("No drives detected", true));
+            else storage.Tables.Add(drivesTbl);
 
-            foreach (var pt in Query("SELECT Name,Size,Type,BootPartition,DiskIndex,Index FROM Win32_DiskPartition"))
-                storage.Items.Add(Sub("Partition " + Str(pt, "Name") + ": " + Size(Num(pt, "Size")) + ", " + Str(pt, "Type") + (Bool(pt, "BootPartition") ? " (boot)" : "")));
+            var volTbl = new TableBlock
+            {
+                Title = "Volumes",
+                Columns = new List<string> { "Drive", "Label", "FS", "Used", "Free", "Total", "Usage" }
+            };
             foreach (var vol in Query("SELECT DeviceID,VolumeName,FileSystem,Size,FreeSpace,DriveType FROM Win32_LogicalDisk WHERE DriveType=3"))
             {
                 double size = Num(vol, "Size"), free = Num(vol, "FreeSpace");
                 string pct = size > 0 ? ((size - free) / size * 100).ToString("0") + "%" : "";
-                storage.Items.Add(Line("Volume " + Str(vol, "DeviceID") + " " + Str(vol, "VolumeName") + " [" + Str(vol, "FileSystem") + "]: " + Size(size - free) + " used of " + Size(size) + ", " + Size(free) + " free (" + pct + ")"));
+                volTbl.Rows.Add(Row(Str(vol, "DeviceID"), Str(vol, "VolumeName"), Str(vol, "FileSystem"), Size(size - free), Size(free), Size(size), pct));
             }
+            if (volTbl.Rows.Count > 0) storage.Tables.Add(volTbl);
+
+            var partTbl = new TableBlock
+            {
+                Title = "Partitions",
+                Columns = new List<string> { "Partition", "Size", "Type" }
+            };
+            foreach (var pt in Query("SELECT Name,Size,Type,BootPartition,DiskIndex,Index FROM Win32_DiskPartition"))
+                partTbl.Rows.Add(Row(Str(pt, "Name"), Size(Num(pt, "Size")), Str(pt, "Type") + (Bool(pt, "BootPartition") ? " (boot)" : "")));
+            if (partTbl.Rows.Count > 0) storage.Tables.Add(partTbl);
             return storage;
         }
 
@@ -382,39 +533,67 @@ namespace SysSpecs
         static Section AudioSection()
         {
             var audio = new Section { Key = "audio", Title = "Audio" };
+            var tbl = new TableBlock
+            {
+                Columns = new List<string> { "Device", "Manufacturer", "Status" }
+            };
             foreach (var a in Query("SELECT Name,Manufacturer,Status,ProductName,StatusInfo FROM Win32_SoundDevice"))
             {
-                audio.Items.Add(Line(Str(a, "Name"), true));
-                audio.Items.Add(Sub("Manufacturer: " + Str(a, "Manufacturer") + "   Product: " + Str(a, "ProductName") + "   Status: " + Str(a, "Status")));
+                audio.Items.Add(SumLine(Str(a, "Name")));
+                tbl.Rows.Add(Row(Str(a, "Name"), Str(a, "Manufacturer"), Str(a, "Status")));
             }
-            if (audio.Items.Count == 0) audio.Items.Add(Line("No audio devices detected", true));
+            if (tbl.Rows.Count == 0) audio.Items.Add(Line("No audio devices detected", true));
+            else audio.Tables.Add(tbl);
             return audio;
         }
 
         static Section PeripheralsSection()
         {
             var per = new Section { Key = "peripherals", Title = "Peripherals" };
+            var inputTbl = new TableBlock
+            {
+                Title = "Input Devices",
+                Columns = new List<string> { "Type", "Device", "Details", "Status" }
+            };
             foreach (var k in Query("SELECT Name,Layout,NumberOfFunctionKeys,Status,DeviceID FROM Win32_Keyboard").GroupBy(m => Str(m, "Name")))
             {
                 var kb = k.First();
-                per.Items.Add(Line("Keyboard: " + k.Key));
-                per.Items.Add(Sub("Layout: " + Str(kb, "Layout") + "   Function keys: " + Num(kb, "NumberOfFunctionKeys") + "   Status: " + Str(kb, "Status")));
+                inputTbl.Rows.Add(Row("Keyboard", k.Key, "Layout " + Str(kb, "Layout") + ", " + Num(kb, "NumberOfFunctionKeys") + " F-keys", Str(kb, "Status")));
             }
             foreach (var p in Query("SELECT Name,Manufacturer,NumberOfButtons,Status,DeviceID FROM Win32_PointingDevice").GroupBy(m => Str(m, "Name")))
             {
                 var pd = p.First();
-                per.Items.Add(Line("Pointing device: " + p.Key));
-                per.Items.Add(Sub("Manufacturer: " + Str(pd, "Manufacturer") + "   Buttons: " + Num(pd, "NumberOfButtons") + "   Status: " + Str(pd, "Status")));
+                inputTbl.Rows.Add(Row("Pointing", p.Key, Join(Str(pd, "Manufacturer"), Num(pd, "NumberOfButtons") > 0 ? "(" + Num(pd, "NumberOfButtons") + " buttons)" : ""), Str(pd, "Status")));
             }
+            if (inputTbl.Rows.Count > 0) per.Tables.Add(inputTbl);
+
             var presentPnp = Query("SELECT Name,PNPClass FROM Win32_PnPEntity WHERE Present=TRUE");
             var usbNames = presentPnp.Where(m => Str(m, "PNPClass") == "USB").Select(m => Str(m, "Name")).Where(s => s != "").Distinct().ToList();
-            per.Items.Add(Line("USB devices connected: " + usbNames.Count));
-            foreach (var u in usbNames) per.Items.Add(Sub(u));
+            if (usbNames.Count > 0)
+            {
+                var usbTbl = new TableBlock
+                {
+                    Title = "USB Devices (" + usbNames.Count + ")",
+                    Columns = new List<string> { "Device" }
+                };
+                foreach (var u in usbNames) usbTbl.Rows.Add(Row(u));
+                per.Tables.Add(usbTbl);
+            }
+
             var problems = Query("SELECT Name,ConfigManagerErrorCode,PNPClass FROM Win32_PnPEntity WHERE ConfigManagerErrorCode<>0");
-            per.Items.Add(Line("Devices with driver/configuration errors: " + problems.Count, problems.Count == 0));
-            foreach (var pr in problems) per.Items.Add(Sub(Str(pr, "Name") + " (code " + Num(pr, "ConfigManagerErrorCode") + ", class " + Str(pr, "PNPClass") + ")"));
-            per.Items.Add(Line("Total PnP devices: " + presentPnp.Count));
-            if (per.Items.Count == 0) per.Items.Add(Line("No peripherals detected"));
+            if (problems.Count > 0)
+            {
+                var errTbl = new TableBlock
+                {
+                    Title = "Driver / Configuration Errors (" + problems.Count + ")",
+                    Columns = new List<string> { "Device", "Class", "Error Code" }
+                };
+                foreach (var pr in problems)
+                    errTbl.Rows.Add(Row(Str(pr, "Name"), Str(pr, "PNPClass"), "Code " + Num(pr, "ConfigManagerErrorCode")));
+                per.Tables.Add(errTbl);
+            }
+
+            per.Items.Add(Line("Total PnP devices: " + presentPnp.Count + "   |   Driver errors: " + problems.Count));
             return per;
         }
 
@@ -424,21 +603,39 @@ namespace SysSpecs
             var configs = new Dictionary<int, Dictionary<string, object>>();
             foreach (var c in Query("SELECT Index,IPAddress,IPSubnet,DefaultIPGateway,DNSServerSearchOrder,DHCPEnabled,DHCPServer,MACAddress,IPEnabled FROM Win32_NetworkAdapterConfiguration WHERE IPEnabled=TRUE"))
                 configs[(int)Num(c, "Index")] = c;
+
+            var adapterTbl = new TableBlock
+            {
+                Title = "Adapters",
+                Columns = new List<string> { "Adapter", "Connection", "Status", "Speed", "MAC" }
+            };
+            var ipTbl = new TableBlock
+            {
+                Title = "IP Configuration",
+                Columns = new List<string> { "Connection", "IP Address", "Subnet", "Gateway", "DNS", "DHCP" }
+            };
+
             foreach (var n in Query("SELECT Index,Name,NetConnectionID,MACAddress,NetConnectionStatus,Speed,AdapterType,Manufacturer,PhysicalAdapter FROM Win32_NetworkAdapter WHERE PhysicalAdapter=TRUE OR NetConnectionStatus=2"))
             {
                 bool up = Num(n, "NetConnectionStatus") == 2;
-                net.Items.Add(Line(Str(n, "Name") + " - " + (up ? "Connected" : "Not connected"), up));
-                net.Items.Add(Sub("Connection name: " + Str(n, "NetConnectionID") + "   Manufacturer: " + Str(n, "Manufacturer") + "   Type: " + Str(n, "AdapterType")));
-                net.Items.Add(Sub("MAC: " + Str(n, "MACAddress")));
-                net.Items.Add(Sub("Link speed: " + (Num(n, "Speed") > 0 ? (Num(n, "Speed") / 1000000.0).ToString("0") + " Mbps" : "n/a")));
+                string name = Str(n, "Name");
+                string conn = Str(n, "NetConnectionID");
+                string spd = Num(n, "Speed") > 0 ? (Num(n, "Speed") / 1000000.0).ToString("0") + " Mbps" : "n/a";
+                if (up) net.Items.Add(SumLine(name + " - Connected"));
+                adapterTbl.Rows.Add(Row(name, conn, up ? "Connected" : "Not connected", spd, Str(n, "MACAddress")));
+
                 if (configs.TryGetValue((int)Num(n, "Index"), out var cfg))
                 {
-                    net.Items.Add(Sub("IP: " + StrArr(cfg, "IPAddress") + "   Subnet: " + StrArr(cfg, "IPSubnet")));
-                    net.Items.Add(Sub("Gateway: " + StrArr(cfg, "DefaultIPGateway") + "   DNS: " + StrArr(cfg, "DNSServerSearchOrder")));
-                    net.Items.Add(Sub("DHCP: " + (Bool(cfg, "DHCPEnabled") ? "Yes (server " + Str(cfg, "DHCPServer") + ")" : "No")));
+                    string dhcp = Bool(cfg, "DHCPEnabled") ? "Yes (" + Str(cfg, "DHCPServer") + ")" : "No";
+                    ipTbl.Rows.Add(Row(string.IsNullOrEmpty(conn) ? name : conn, StrArr(cfg, "IPAddress"), StrArr(cfg, "IPSubnet"), StrArr(cfg, "DefaultIPGateway"), StrArr(cfg, "DNSServerSearchOrder"), dhcp));
                 }
             }
-            if (net.Items.Count == 0) net.Items.Add(Line("No network adapters detected"));
+            if (adapterTbl.Rows.Count == 0) net.Items.Add(Line("No network adapters detected"));
+            else
+            {
+                net.Tables.Add(adapterTbl);
+                if (ipTbl.Rows.Count > 0) net.Tables.Add(ipTbl);
+            }
             return net;
         }
 

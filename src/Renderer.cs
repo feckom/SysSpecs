@@ -27,6 +27,10 @@ namespace SysSpecs
         public static readonly Color Note = ColorTranslator.FromHtml("#B8C4CC");
         public static readonly Color Selected = ColorTranslator.FromHtml("#6F8FA8");
         public static readonly Color Accent = ColorTranslator.FromHtml("#9DD3F5");
+        public static readonly Color TableHeaderBg = ColorTranslator.FromHtml("#444442");
+        public static readonly Color TableRowAlt = ColorTranslator.FromHtml("#4B4B49");
+        public static readonly Color TableBorder = ColorTranslator.FromHtml("#626260");
+        public static readonly Color TableKey = ColorTranslator.FromHtml("#C8D4DC");
         public static readonly Font UiFont = new Font("Segoe UI", 9f, FontStyle.Regular, GraphicsUnit.Point);
         public static readonly Font HeaderFont = new Font("Segoe UI", 9f, FontStyle.Bold, GraphicsUnit.Point);
     }
@@ -37,6 +41,8 @@ namespace SysSpecs
         public Rectangle Rect;
         public Section Section;
         public Item Item;
+        public TableRow Row;
+        public string CopyText;
     }
 
     public static class IconCache
@@ -72,7 +78,11 @@ namespace SysSpecs
         static readonly SolidBrush WarnBrush = new SolidBrush(Theme.TempWarn);
         static readonly SolidBrush HotBrush = new SolidBrush(Theme.TempHot);
         static readonly SolidBrush HoverBrush = new SolidBrush(Theme.RowHover);
+        static readonly SolidBrush TableHeaderBrush = new SolidBrush(Theme.TableHeaderBg);
+        static readonly SolidBrush TableAltBrush = new SolidBrush(Theme.TableRowAlt);
         static readonly Pen DividerPen = new Pen(Theme.SectionDivider);
+        static readonly Pen TableBorderPen = new Pen(Theme.TableBorder);
+        const int TablePadX = 8, TableRowH = 22, TableHeaderH = 24, TableTitleH = 20, TableGap = 10;
 
         public static string TempText(double t) => Math.Round(t).ToString("0") + " °C";
 
@@ -114,7 +124,11 @@ namespace SysSpecs
                 hits?.Add(new Hit { Rect = new Rectangle(IconX + offsetX, y, Math.Max(titleSize.Width + TitleX - IconX, width - IconX - 16), headerH), Section = sec });
                 y += headerH;
 
-                foreach (var item in sec.Items.Where(Visible))
+                var itemsToDraw = compact
+                    ? sec.Items.Where(Visible)
+                    : sec.Items.Where(i => Visible(i) && !i.SummaryOnly);
+
+                foreach (var item in itemsToDraw)
                 {
                     bool itemHovered = hover != null && hover.Item == item;
                     var textSize = TextRenderer.MeasureText(item.Text, Theme.UiFont, new Size(int.MaxValue, int.MaxValue), Flags);
@@ -155,24 +169,204 @@ namespace SysSpecs
                     });
                     y += lineH;
                 }
+
+                if (!compact && sec.Tables != null && sec.Tables.Count > 0)
+                {
+                    if (itemsToDraw.Any()) y += 4;
+                    int tableX = ItemX + offsetX;
+                    int availW = Math.Max(200, contentRight - tableX);
+                    foreach (var tbl in sec.Tables)
+                    {
+                        if (tbl.Rows == null || tbl.Rows.Count == 0) continue;
+                        y = DrawTable(g, sec, tbl, tableX, y, availW, hits, hover);
+                        y += TableGap;
+                    }
+                }
+
                 y += gap;
             }
             return y;
         }
 
+        static int[] MeasureTableColumns(TableBlock tbl)
+        {
+            int colCount = tbl.Columns != null && tbl.Columns.Count > 0
+                ? tbl.Columns.Count
+                : tbl.Rows.Max(r => r.Cells?.Count ?? 0);
+            if (colCount <= 0) return Array.Empty<int>();
+
+            var widths = new int[colCount];
+            if (tbl.Columns != null)
+            {
+                for (int c = 0; c < Math.Min(colCount, tbl.Columns.Count); c++)
+                {
+                    int w = TextRenderer.MeasureText(tbl.Columns[c] ?? "", Theme.HeaderFont, new Size(int.MaxValue, int.MaxValue), Flags).Width;
+                    widths[c] = Math.Max(widths[c], w + TablePadX * 2);
+                }
+            }
+            foreach (var row in tbl.Rows)
+            {
+                if (row.Cells == null) continue;
+                for (int c = 0; c < Math.Min(colCount, row.Cells.Count); c++)
+                {
+                    string txt = row.Cells[c] ?? "";
+                    int w = TextRenderer.MeasureText(txt, Theme.UiFont, new Size(int.MaxValue, int.MaxValue), Flags).Width;
+                    if (row.Temp.HasValue && row.TempCol == c)
+                    {
+                        int tw = TextRenderer.MeasureText(TempText(row.Temp.Value), Theme.UiFont, new Size(int.MaxValue, int.MaxValue), Flags).Width + 16;
+                        w = string.IsNullOrEmpty(txt) ? tw : w + 12 + tw;
+                    }
+                    widths[c] = Math.Max(widths[c], w + TablePadX * 2);
+                }
+            }
+            // Key-value tables: give key column a comfortable minimum width
+            if ((tbl.Columns == null || tbl.Columns.Count == 0) && colCount == 2)
+                widths[0] = Math.Max(widths[0], 160);
+            return widths;
+        }
+
+        static int DrawTable(Graphics g, Section sec, TableBlock tbl, int x, int y, int availW, List<Hit> hits, Hit hover)
+        {
+            if (!string.IsNullOrEmpty(tbl.Title))
+            {
+                TextRenderer.DrawText(g, tbl.Title, Theme.HeaderFont, new Point(x, y + 1), Theme.SubValue, Flags);
+                y += TableTitleH;
+            }
+
+            var widths = MeasureTableColumns(tbl);
+            if (widths.Length == 0) return y;
+
+            int totalW = widths.Sum();
+            if (totalW < availW)
+            {
+                widths[widths.Length - 1] += availW - totalW;
+                totalW = availW;
+            }
+
+            bool hasHeader = tbl.Columns != null && tbl.Columns.Count > 0;
+            bool isKv = !hasHeader && widths.Length == 2;
+            int tableTop = y;
+
+            if (hasHeader)
+            {
+                g.FillRectangle(TableHeaderBrush, x, y, totalW, TableHeaderH);
+                int cx = x;
+                for (int c = 0; c < widths.Length; c++)
+                {
+                    string h = c < tbl.Columns.Count ? (tbl.Columns[c] ?? "") : "";
+                    TextRenderer.DrawText(g, h, Theme.HeaderFont, new Point(cx + TablePadX, y + 4), Theme.Header, Flags);
+                    cx += widths[c];
+                }
+                y += TableHeaderH;
+                g.DrawLine(TableBorderPen, x, y, x + totalW, y);
+            }
+
+            for (int r = 0; r < tbl.Rows.Count; r++)
+            {
+                var row = tbl.Rows[r];
+                var rowRect = new Rectangle(x, y, totalW, TableRowH);
+                bool rowHovered = hover != null && hover.Row == row;
+
+                if (rowHovered)
+                    g.FillRectangle(HoverBrush, rowRect);
+                else if (r % 2 == 1)
+                    g.FillRectangle(TableAltBrush, rowRect);
+
+                int cx = x;
+                for (int c = 0; c < widths.Length; c++)
+                {
+                    string val = (row.Cells != null && c < row.Cells.Count) ? (row.Cells[c] ?? "") : "";
+                    var color = (isKv && c == 0) ? Theme.TableKey : Theme.Value;
+                    int tx = cx + TablePadX;
+                    int ty = y + 3;
+
+                    if (row.Temp.HasValue && row.TempCol == c)
+                    {
+                        if (!string.IsNullOrEmpty(val))
+                        {
+                            TextRenderer.DrawText(g, val, Theme.UiFont, new Point(tx, ty), color, Flags);
+                            tx += TextRenderer.MeasureText(val, Theme.UiFont, new Size(int.MaxValue, int.MaxValue), Flags).Width + 12;
+                        }
+                        string tt = TempText(row.Temp.Value);
+                        var tsize = TextRenderer.MeasureText(tt, Theme.UiFont, new Size(int.MaxValue, int.MaxValue), Flags);
+                        var tempColor = row.Temp.Value >= 80 ? Theme.TempHot : Theme.Temp;
+                        TextRenderer.DrawText(g, tt, Theme.UiFont, new Point(tx, ty), tempColor, Flags);
+                        g.FillRectangle(TempStatusBrush(row.Temp.Value), tx + tsize.Width + 6, ty + 3, 8, 8);
+                    }
+                    else if (!string.IsNullOrEmpty(val))
+                    {
+                        TextRenderer.DrawText(g, val, Theme.UiFont, new Point(tx, ty), color, Flags);
+                    }
+                    cx += widths[c];
+                }
+
+                hits?.Add(new Hit
+                {
+                    Rect = rowRect,
+                    Section = sec,
+                    Row = row,
+                    CopyText = FormatRowCopy(row)
+                });
+
+                y += TableRowH;
+                if (r < tbl.Rows.Count - 1)
+                    g.DrawLine(TableBorderPen, x, y, x + totalW, y);
+            }
+
+            // Outer border & subtle vertical column dividers
+            g.DrawRectangle(TableBorderPen, x, tableTop, totalW, y - tableTop);
+            int vx = x;
+            for (int c = 0; c < widths.Length - 1; c++)
+            {
+                vx += widths[c];
+                g.DrawLine(TableBorderPen, vx, tableTop, vx, y);
+            }
+
+            return y;
+        }
+
+        static string FormatRowCopy(TableRow row)
+        {
+            var parts = new List<string>();
+            if (row.Cells != null)
+            {
+                for (int c = 0; c < row.Cells.Count; c++)
+                {
+                    string v = row.Cells[c] ?? "";
+                    if (row.Temp.HasValue && row.TempCol == c)
+                        v = string.IsNullOrEmpty(v) ? TempText(row.Temp.Value) : v + " (" + TempText(row.Temp.Value) + ")";
+                    parts.Add(v);
+                }
+            }
+            return string.Join(" | ", parts.Where(p => !string.IsNullOrEmpty(p)));
+        }
+
         /// <summary>Widest line in pixels, used to size the window to fit everything.</summary>
-        public static int MeasureWidth(IEnumerable<Section> sections)
+        public static int MeasureWidth(IEnumerable<Section> sections, bool compact = false)
         {
             int max = 0;
             foreach (var sec in sections)
             {
                 max = Math.Max(max, TitleX + TextRenderer.MeasureText(sec.Title, Theme.HeaderFont, new Size(int.MaxValue, int.MaxValue), Flags).Width);
-                foreach (var item in sec.Items.Where(Visible))
+                var itemsToDraw = compact
+                    ? sec.Items.Where(Visible)
+                    : sec.Items.Where(i => Visible(i) && !i.SummaryOnly);
+
+                foreach (var item in itemsToDraw)
                 {
                     int w = ItemX + TextRenderer.MeasureText(item.Text, Theme.UiFont, new Size(int.MaxValue, int.MaxValue), Flags).Width;
                     if (item.Temp.HasValue)
                         w += 12 + TextRenderer.MeasureText(TempText(item.Temp.Value), Theme.UiFont, new Size(int.MaxValue, int.MaxValue), Flags).Width + 15;
                     max = Math.Max(max, w);
+                }
+                if (!compact && sec.Tables != null)
+                {
+                    foreach (var tbl in sec.Tables)
+                    {
+                        if (tbl.Rows == null || tbl.Rows.Count == 0) continue;
+                        var cols = MeasureTableColumns(tbl);
+                        max = Math.Max(max, ItemX + cols.Sum());
+                    }
                 }
             }
             return max;
@@ -186,7 +380,24 @@ namespace SysSpecs
             int y = Top;
             foreach (var sec in sections)
             {
-                y += headerH + sec.Items.Count(Visible) * lineH + gap;
+                var itemsToDraw = compact
+                    ? sec.Items.Where(Visible)
+                    : sec.Items.Where(i => Visible(i) && !i.SummaryOnly);
+                int itemCount = itemsToDraw.Count();
+                y += headerH + itemCount * lineH;
+
+                if (!compact && sec.Tables != null && sec.Tables.Count > 0)
+                {
+                    if (itemCount > 0) y += 4;
+                    foreach (var tbl in sec.Tables)
+                    {
+                        if (tbl.Rows == null || tbl.Rows.Count == 0) continue;
+                        if (!string.IsNullOrEmpty(tbl.Title)) y += TableTitleH;
+                        if (tbl.Columns != null && tbl.Columns.Count > 0) y += TableHeaderH;
+                        y += tbl.Rows.Count * TableRowH + TableGap;
+                    }
+                }
+                y += gap;
             }
             return y;
         }
@@ -200,10 +411,7 @@ namespace SysSpecs
             foreach (var sec in sections)
             {
                 sb.AppendLine();
-                sb.AppendLine(sec.Title);
-                sb.AppendLine(new string('-', sec.Title.Length));
-                foreach (var item in sec.Items.Where(Visible))
-                    sb.AppendLine("    " + LineText(item));
+                AppendSectionText(sb, sec);
             }
             return sb.ToString();
         }
@@ -216,11 +424,66 @@ namespace SysSpecs
         public static string SectionText(Section sec)
         {
             var sb = new StringBuilder();
+            AppendSectionText(sb, sec);
+            return sb.ToString().TrimEnd();
+        }
+
+        static void AppendSectionText(StringBuilder sb, Section sec)
+        {
             sb.AppendLine(sec.Title);
             sb.AppendLine(new string('-', sec.Title.Length));
-            foreach (var item in sec.Items.Where(Visible))
+            bool hasTables = sec.Tables != null && sec.Tables.Count > 0;
+            foreach (var item in sec.Items.Where(i => Visible(i) && (!hasTables || !i.SummaryOnly)))
                 sb.AppendLine("    " + LineText(item));
-            return sb.ToString().TrimEnd();
+            if (!hasTables) return;
+
+            foreach (var tbl in sec.Tables)
+            {
+                if (tbl.Rows == null || tbl.Rows.Count == 0) continue;
+                if (!string.IsNullOrEmpty(tbl.Title))
+                    sb.AppendLine("    [" + tbl.Title + "]");
+
+                int colCount = tbl.Columns != null && tbl.Columns.Count > 0
+                    ? tbl.Columns.Count
+                    : tbl.Rows.Max(r => r.Cells?.Count ?? 0);
+                if (colCount <= 0) continue;
+
+                var cellGrid = new List<string[]>();
+                if (tbl.Columns != null && tbl.Columns.Count > 0)
+                    cellGrid.Add(tbl.Columns.ToArray());
+                foreach (var row in tbl.Rows)
+                {
+                    var arr = new string[colCount];
+                    for (int c = 0; c < colCount; c++)
+                    {
+                        string v = (row.Cells != null && c < row.Cells.Count) ? (row.Cells[c] ?? "") : "";
+                        if (row.Temp.HasValue && row.TempCol == c)
+                            v = string.IsNullOrEmpty(v) ? TempText(row.Temp.Value) : v + " (" + TempText(row.Temp.Value) + ")";
+                        arr[c] = v;
+                    }
+                    cellGrid.Add(arr);
+                }
+
+                var colW = new int[colCount];
+                foreach (var r in cellGrid)
+                    for (int c = 0; c < colCount; c++)
+                        colW[c] = Math.Max(colW[c], (r[c] ?? "").Length);
+
+                for (int i = 0; i < cellGrid.Count; i++)
+                {
+                    var r = cellGrid[i];
+                    var line = new StringBuilder("    ");
+                    for (int c = 0; c < colCount; c++)
+                    {
+                        string val = r[c] ?? "";
+                        line.Append(c < colCount - 1 ? val.PadRight(colW[c] + 3) : val);
+                    }
+                    sb.AppendLine(line.ToString().TrimEnd());
+                    if (i == 0 && tbl.Columns != null && tbl.Columns.Count > 0)
+                        sb.AppendLine("    " + new string('-', colW.Sum() + (colCount - 1) * 3));
+                }
+                sb.AppendLine();
+            }
         }
     }
 }
