@@ -2,8 +2,6 @@
 
 A portable, single-file Windows hardware information viewer written in C# (.NET 8, WinForms).
 
-![SysSpecs screenshot](screenshot.png)
-
 ## Features
 
 - Sections for Operating System, CPU, RAM, Motherboard, Graphics, Storage, Optical Drives, Audio, Peripherals and Network
